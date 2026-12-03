@@ -55,6 +55,11 @@ public:
     // Whatever shows a folder on the drive mounted at `root` leaves it,
     // before the drive is let go of or changed.
     Q_INVOKABLE void leave(const QString &root);
+    // Mounts the drive that's listed but not mounted yet (its row's
+    // "volume", the device it's on). Off the UI thread, in GIO, which asks
+    // for a password through polkit when the drive needs one; `mounted`
+    // says where it went, `failed` why it couldn't.
+    Q_INVOKABLE void mount(const QString &volume);
 
     struct Mount {
         QString root;
@@ -73,12 +78,23 @@ public:
     // it can't be) and how much is free.
     static QVariantList physicalDrives(const QList<Mount> &mounts, const QString &systemDevice);
 
+    struct Volume {
+        QString device;
+        QString name;
+    };
+    // Drives GIO knows but nobody has mounted (a second internal disk, a
+    // stick left unmounted), after the mounted ones: each has no path yet,
+    // only its "volume" to mount, and nothing free to show.
+    static QVariantList unmountedDrives(const QList<Volume> &volumes, const QVariantList &mounted);
+
 signals:
     void changed();
     // A drive is about to be let go of: whatever shows a folder on it
     // leaves, so Folio itself doesn't keep it busy.
     void releasing(const QString &root);
     void failed(const QString &message);
+    // The drive on `volume` is mounted at `root`.
+    void mounted(const QString &volume, const QString &root);
 
 private:
     void refreshPlaces();

@@ -769,6 +769,26 @@ private slots:
         QCOMPARE(drives.at(2).toMap().value("free").toLongLong(), -1);
     }
 
+    void unmountedDrivesListedAfterMountedOnes()
+    {
+        // A second internal partition nobody mounted is listed to mount,
+        // with no path and nothing free; one mounted already isn't again.
+        Places::Mount data{"/run/media/me/LinuxD", "/dev/nvme0n1p8", "ext4", "LinuxD"};
+        data.canUnmount = true;
+        const auto mounted = Places::physicalDrives({data}, "/dev/mapper/root");
+        const auto drives = Places::unmountedDrives(
+            {{"/dev/nvme0n1p8", "LinuxD"}, {"/dev/sda1", "Backup"}, {"/dev/sdb1", ""}, {"/dev/sda1", "Backup"}},
+            mounted);
+        QCOMPARE(drives.size(), 2);
+        const auto backup = drives.at(0).toMap();
+        QCOMPARE(backup.value("name").toString(), QString("Backup"));
+        QCOMPARE(backup.value("volume").toString(), QString("/dev/sda1"));
+        QCOMPARE(backup.value("path").toString(), QString());
+        QCOMPARE(backup.value("release").toString(), QString());
+        QCOMPARE(backup.value("free").toLongLong(), -1);
+        QCOMPARE(drives.at(1).toMap().value("name").toString(), QString("sdb1"));
+    }
+
     void disksParseWholeDisksFromUdisks()
     {
         // As this machine's udisks lists them: the system disk, encrypted,

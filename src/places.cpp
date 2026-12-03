@@ -160,6 +160,64 @@ void released(GObject *source, GAsyncResult *result, gpointer data) {
         g_error_free(error);
 }
 
+// What a mount started from the sidebar reports back once GIO is done.
+struct Mounting {
+    QPointer<Places> places;
+    QString volume;
+    QString name;
+};
+
+void mountedVolume(GObject *source, GAsyncResult *result, gpointer data) {
+    std::unique_ptr<Mounting> mounting(static_cast<Mounting *>(data));
+    GVolume *volume = G_VOLUME(source);
+    GError *error = nullptr;
+    const bool ok = g_volume_mount_finish(volume, result, &error);
+    if (Places *places = mounting->places.data()) {
+        if (ok) {
+            QString root;
+            if (GMount *mount = g_volume_get_mount(volume)) {
+                GFile *file = g_mount_get_root(mount);
+                if (char *path = g_file_get_path(file)) {
+                    root = QString::fromUtf8(path);
+                    g_free(path);
+                }
+                g_object_unref(file);
+                g_object_unref(mount);
+            }
+            places->refresh();
+            if (!root.isEmpty())
+                emit places->mounted(mounting->volume, root);
+        } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED)) {
+            emit places->failed(Places::tr("Couldn't mount %1: %2")
+                                    .arg(mounting->name, QString::fromUtf8(error ? error->message : "")));
+        }
+    }
+    if (error)
+        g_error_free(error);
+}
+
+// The block device a GIO volume is on, or empty for one that isn't a disk
+// (a phone over MTP, a camera over PTP).
+QString volumeDevice(GVolume *volume) {
+    char *device = g_volume_get_identifier(volume, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE);
+    const QString path = QString::fromUtf8(device ? device : "");
+    g_free(device);
+    return path.startsWith("/dev/") && !path.startsWith("/dev/bus/") ? path : QString();
+}
+
+// Visits every GIO volume on a block device, with that device.
+template <typename Fn>
+void forEachGVolume(Fn &&fn) {
+    static GVolumeMonitor *const monitor = g_volume_monitor_get();
+    GList *volumes = g_volume_monitor_get_volumes(monitor);
+    for (GList *l = volumes; l; l = l->next) {
+        GVolume *volume = G_VOLUME(l->data);
+        if (const QString device = volumeDevice(volume); !device.isEmpty())
+            fn(device, volume);
+    }
+    g_list_free_full(volumes, g_object_unref);
+}
+
 // Whether a mount could be a physical drive to show in the sidebar: a real
 // block device (not loop or zram), not a pseudo-filesystem, and not mounted
 // where the system lives.
@@ -446,7 +504,23 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts, const QString &s
         // eject makes sure it can be (the stick powered down, the disc out).
         const QString release = m.canEject ? "eject" : m.canUnmount ? "unmount" : "";
         drives << QVariantMap{{"name", name.isEmpty() ? m.root : name}, {"path", m.root}, {"icon", "drive"},
-                              {"release", release}, {"free", m.free}};
+                              {"release", release}, {"free", m.free}, {"device", m.device}};
+    }
+    return drives;
+}
+
+QVariantList Places::unmountedDrives(const QList<Volume> &volumes, const QVariantList &mounted) {
+    QVariantList drives;
+    QStringList seen;
+    for (const QVariant &d : mounted)
+        seen << d.toMap().value("device").toString();
+    for (const Volume &v : volumes) {
+        if (v.device.isEmpty() || seen.contains(v.device))
+            continue;
+        seen << v.device;
+        drives << QVariantMap{{"name", v.name.isEmpty() ? QFileInfo(v.device).fileName() : v.name},
+                              {"path", QString()}, {"icon", "drive"}, {"release", QString()},
+                              {"free", qint64(-1)}, {"volume", v.device}, {"device", v.device}};
     }
     return drives;
 }
@@ -519,7 +593,23 @@ void Places::mountsRead() {
             }
         }
     }
-    const QVariantList devices = physicalDrives(mounts, m_systemDevice);
+    QVariantList devices = physicalDrives(mounts, m_systemDevice);
+    // GIO leaves out what the system runs from, and what's mounted is
+    // listed above already.
+    QList<Volume> unmounted;
+    forEachGVolume([&](const QString &device, GVolume *volume) {
+        GMount *mount = g_volume_get_mount(volume);
+        if (mount) {
+            g_object_unref(mount);
+            return;
+        }
+        if (!g_volume_can_mount(volume) || device == m_systemDevice)
+            return;
+        char *name = g_volume_get_name(volume);
+        unmounted << Volume{device, QString::fromUtf8(name ? name : "")};
+        g_free(name);
+    });
+    devices += unmountedDrives(unmounted, devices);
     if (devices != m_devices) {
         m_devices = devices;
         emit changed();
@@ -556,4 +646,24 @@ void Places::eject(const QString &path) {
     else
         g_mount_unmount_with_operation(mount, G_MOUNT_UNMOUNT_NONE, nullptr, nullptr, released, context);
     g_object_unref(mount);
+}
+
+void Places::mount(const QString &volume) {
+    GVolume *found = nullptr;
+    forEachGVolume([&](const QString &device, GVolume *v) {
+        if (!found && device == volume)
+            found = G_VOLUME(g_object_ref(v));
+    });
+    if (!found) {
+        emit failed(tr("%1 is gone.").arg(volume));
+        refresh();
+        return;
+    }
+    char *name = g_volume_get_name(found);
+    auto *context = new Mounting{this, volume, QString::fromUtf8(name ? name : "")};
+    g_free(name);
+    // No mount operation: udisks asks polkit, whose agent asks for the
+    // password itself when the drive needs one.
+    g_volume_mount(found, G_MOUNT_MOUNT_NONE, nullptr, nullptr, mountedVolume, context);
+    g_object_unref(found);
 }

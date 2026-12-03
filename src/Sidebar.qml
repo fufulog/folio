@@ -33,6 +33,26 @@ Rectangle {
         if (pane)
             pane.focusView()
     }
+    // A drive listed but not mounted yet is mounted first, and opened once
+    // it is (where it lands is only known then).
+    property string mounting
+    function openDrive(drive) {
+        if (drive.volume) {
+            mounting = drive.volume
+            places.mount(drive.volume)
+        } else {
+            go(drive.path)
+        }
+    }
+    Connections {
+        target: places
+        function onMounted(volume, root) {
+            if (volume !== sidebar.mounting)
+                return
+            sidebar.mounting = ""
+            sidebar.go(root)
+        }
+    }
 
     // Something is being dragged over the sidebar (anywhere on it, rows
     // included), so the pin box shows.
@@ -75,6 +95,8 @@ Rectangle {
             return
         if (row.root !== undefined)
             sidebar.target.open(row.path)
+        else if (row.volume)
+            openDrive(row)
         else
             sidebar.go(row.path)
         finish()
@@ -163,7 +185,7 @@ Rectangle {
     }
     Connections {
         target: driveMenuLoader.item
-        function onOpenRequested(path) { sidebar.go(path); sidebar.finish() }
+        function onOpenRequested(drive) { sidebar.openDrive(drive); sidebar.finish() }
         function onFormatRequested(disk) { if (sidebar.pane) sidebar.pane.openFormat(disk) }
     }
 
@@ -174,7 +196,7 @@ Rectangle {
         for (const list of [places.places, places.pinned, places.views, places.devices,
                             plugins.sections.filter(section => section.view).map(section => section.view)]) {
             for (const p of list) {
-                if (p.path !== "/" && (here === p.path || here.startsWith(p.path + "/")) && p.path.length > best.length)
+                if (p.path && p.path !== "/" && (here === p.path || here.startsWith(p.path + "/")) && p.path.length > best.length)
                     best = p.path
             }
         }
@@ -485,8 +507,8 @@ Rectangle {
                     dropPath: modelData.path
                     text: modelData.name
                     glyph: eject.visible ? "" : modelData.icon
-                    active: sidebar.activePath === modelData.path
-                    onClicked: sidebar.go(modelData.path)
+                    active: !!modelData.path && sidebar.activePath === modelData.path
+                    onClicked: sidebar.openDrive(modelData)
                     detail: {
                         translator.language // Re-read when the language (and so its digits) changes.
                         return modelData.free < 0 ? "" : Format.free(modelData.free)
