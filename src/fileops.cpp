@@ -247,7 +247,7 @@ static bool writeAll(int fd, const char *data, qint64 size) {
 // QFile::copy, it never overwrites, and the copy gets the file's permissions:
 // it's made with them, so a private file is never open to others while it's
 // copied.
-static bool copyFile(const QString &from, const QString &to, bool move, FileOps::Job *job) {
+static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) {
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;
@@ -257,8 +257,6 @@ static bool copyFile(const QString &from, const QString &to, bool move, FileOps:
     if (source < 0 || !in.open(source, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)
         || !out.open(QIODevice::WriteOnly | QIODevice::NewOnly, in.permissions()))
         return false;
-    struct stat sourceInfo{};
-    const bool keepMtime = move && ::fstat(in.handle(), &sourceInfo) == 0 && S_ISREG(sourceInfo.st_mode);
     bool kernel = true, ok = true;
     QByteArray buffer;
     for (;;) {
@@ -296,15 +294,9 @@ static bool copyFile(const QString &from, const QString &to, bool move, FileOps:
         if (job)
             job->bytes += n;
     }
-    // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
-    // updates; the moved/copied file is still kept.
-    if (ok) {
+    // Some drives (FAT) keep no permissions; the copy is still a copy.
+    if (ok)
         out.setPermissions(in.permissions());
-        if (keepMtime) {
-            const timespec times[2] = {{0, UTIME_OMIT}, sourceInfo.st_mtim};
-            (void)::futimens(out.handle(), times);
-        }
-    }
     out.close();
     if (!ok)
         out.remove();
@@ -335,13 +327,21 @@ static FileOps::Step identified(FileOps::Step step) {
     return step;
 }
 
+// Restores an item's modified time without following links. Best-effort: some
+// drives (FAT, FUSE/GVfs) reject timestamp updates, and a move should still
+// succeed there.
+static void setModifiedTime(const QString &path, timespec modified) {
+    const timespec times[2] = {{0, UTIME_OMIT}, modified};
+    (void)::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), times, AT_SYMLINK_NOFOLLOW);
+}
+
 bool FileOps::copyRecursively(const QString &from, const QString &to, QString *error, bool move, Job *job,
                               bool *made, QList<Step> *moved) {
     const QFileInfo info(from);
     if (made)
         *made = false;
     // Moving, the original once it's gone is the item at `to`, made again
-    // under another inode, which undo follows.
+    // under another inode, which undo follows — and keeping its modified time.
     struct stat was;
     const bool known = move && ::lstat(QFile::encodeName(from).constData(), &was) == 0;
     const auto went = [&] {
@@ -367,16 +367,14 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         if (made)
             *made = true;
         if (move) {
-            if (known) {
-                const timespec times[2] = {{0, UTIME_OMIT}, was.st_mtim};
-                (void)::utimensat(AT_FDCWD, QFile::encodeName(to).constData(), times, AT_SYMLINK_NOFOLLOW);
-            }
+            if (known)
+                setModifiedTime(to, was.st_mtim);
             QFile::remove(from) ? went() : left();
         }
         return true;
     }
     if (!info.isDir()) {
-        if (!copyFile(from, to, move, job)) {
+        if (!copyFile(from, to, job)) {
             // Stopped when asked: that's not a problem to report.
             if (!job || !job->cancelled)
                 *error = QObject::tr("Couldn't copy %1.").arg(info.fileName());
@@ -384,8 +382,11 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         }
         if (made)
             *made = true;
-        if (move)
+        if (move) {
+            if (known && S_ISREG(was.st_mode))
+                setModifiedTime(to, was.st_mtim);
             QFile::remove(from) ? went() : left();
+        }
         return true;
     }
     // A folder that can't be read would list as empty and be copied empty.
@@ -435,10 +436,8 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         if (counter)
             counter->done.fetch_add(1);
     }
-    if (known) {
-        const timespec times[2] = {{0, UTIME_OMIT}, was.st_mtim};
-        (void)::utimensat(AT_FDCWD, QFile::encodeName(to).constData(), times, AT_SYMLINK_NOFOLLOW);
-    }
+    if (move && known)
+        setModifiedTime(to, was.st_mtim);
     QFile::setPermissions(to, info.permissions());
     // Only once it's empty: what turned up in it while the rest moved was
     // never copied, so it stays where it is, and the folder with it.
@@ -1967,10 +1966,8 @@ static QString unchanged(const QList<FileOps::Step> &steps, bool undoing) {
 
 // Gives a folder made again its permissions and modified time.
 static void settle(const FileOps::Step &step) {
-    const QByteArray path = QFile::encodeName(step.path);
-    ::chmod(path.constData(), step.mode & 07777);
-    const timespec times[2] = {{0, UTIME_OMIT}, step.modified};
-    ::utimensat(AT_FDCWD, path.constData(), times, AT_SYMLINK_NOFOLLOW);
+    ::chmod(QFile::encodeName(step.path).constData(), step.mode & 07777);
+    setModifiedTime(step.path, step.modified);
 }
 
 // Makes the change in `step` the other way (back, or forward again),
