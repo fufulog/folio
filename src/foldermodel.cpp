@@ -1217,10 +1217,9 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
                 if (url.isLocalFile()) {
                     // Fully decoded URLs can replace invalid percent-encoded
                     // bytes with U+FFFD, pointing Recents at another item.
-                    const QString path = url.toLocalFile();
                     const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
-                    if (!raw.contains('\0') && QFile::encodeName(path) == raw)
-                        used.push_back({path, when});
+                    if (!raw.contains('\0') && QFile::encodeName(url.path(QUrl::FullyDecoded)) == raw)
+                        used.push_back({url.toLocalFile(), when});
                 }
             }
         }
@@ -1334,6 +1333,7 @@ static int itemCountBounded(const QString &folder, bool showHidden, const std::f
     if (!dir)
         return -1;
     int count = 0;
+    int scanned = 0;
     for (;;) {
         errno = 0;
         dirent *ent = ::readdir(dir);
@@ -1343,17 +1343,18 @@ static int itemCountBounded(const QString &folder, bool showHidden, const std::f
             return err != 0 ? -1 : count;
         }
         const char *raw = ent->d_name;
-        if (skipDotEntry(raw, showHidden) || !isExactFilename(raw))
+        if (skipDotEntry(raw, showHidden))
             continue;
         if (stop && stop()) {
             ::closedir(dir);
             return -1;
         }
-        ++count;
-        if (limit > 0 && count > limit) {
+        if (limit > 0 && ++scanned > limit) {
             ::closedir(dir);
             return -2;
         }
+        if (isExactFilename(raw))
+            ++count;
     }
 }
 
