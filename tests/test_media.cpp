@@ -617,17 +617,34 @@ private slots:
             "page/128/1/ffffff/000000/" + encodedNote,
             "unrecognized",
         };
-        for (int round = 0; round < 50; ++round) {
+        QThread *const expected = QThread::currentThread();
+        const int rounds = 50;
+        const int total = rounds * ids.size();
+        const auto done = std::make_shared<std::atomic_int>(0);
+        const auto wrongThread = std::make_shared<std::atomic_int>(0);
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(5000);
+        for (int round = 0; round < rounds; ++round) {
             for (const QString &id : ids) {
                 auto *r = provider.requestImageResponse(id, {});
-                const auto emittedOn = std::make_shared<QThread *>(nullptr);
                 QObject::connect(r, &QQuickImageResponse::finished, r,
-                                 [emittedOn] { *emittedOn = QThread::currentThread(); }, Qt::DirectConnection);
+                                 [expected, done, wrongThread, total, &loop] {
+                                     if (QThread::currentThread() != expected)
+                                         wrongThread->fetch_add(1, std::memory_order_relaxed);
+                                     if (done->fetch_add(1, std::memory_order_acq_rel) + 1 == total)
+                                         QMetaObject::invokeMethod(&loop, &QEventLoop::quit, Qt::QueuedConnection);
+                                 },
+                                 Qt::DirectConnection);
                 QObject::connect(r, &QQuickImageResponse::finished, r, &QObject::deleteLater);
-                QTRY_VERIFY(*emittedOn);
-                QCOMPARE(*emittedOn, QThread::currentThread());
             }
         }
+        if (done->load(std::memory_order_acquire) < total)
+            loop.exec();
+        QCOMPARE(done->load(std::memory_order_acquire), total);
+        QCOMPARE(wrongThread->load(std::memory_order_relaxed), 0);
     }
 
     void previewerPicksAViewerForEachType()
