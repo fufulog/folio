@@ -606,6 +606,7 @@ private slots:
         const QString note = dir.filePath("note.txt");
         write(note, "hello world");
 
+        QEventLoop loop;
         Thumbnails thumbnails(dir.filePath("cache"), {dir.path()}, {}, 10000);
         ThumbnailProvider provider(&thumbnails);
         const QString encodedPic = QString::fromUtf8(QUrl::toPercentEncoding(picture));
@@ -622,7 +623,6 @@ private slots:
         const int total = rounds * ids.size();
         const auto done = std::make_shared<std::atomic_int>(0);
         const auto wrongThread = std::make_shared<std::atomic_int>(0);
-        QEventLoop loop;
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
