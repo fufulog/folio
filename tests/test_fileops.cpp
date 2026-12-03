@@ -1527,7 +1527,9 @@ private slots:
         FolderModel::Entry entry;
         entry.path = dir.path();
         FolderModel::summarize(entry, false);
+        QCOMPARE(entry.itemCount, 2);
         QCOMPARE(entry.peek, QStringList({valid, dir.filePath("b.png")}));
+        QCOMPARE(FolderModel::itemCount(dir.path(), false), 2);
     }
 
     void recentsDoNotResolveInvalidFilenameBytesToAnotherFile()
@@ -1541,6 +1543,7 @@ private slots:
         const QString xbel = dir.filePath("recently-used.xbel");
         write(xbel, "<xbel>"
                     "<bookmark href=\"" + url + "/victim-%FF.txt\" modified=\"2026-03-01T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/ordinary.txt%00ignored\" modified=\"2026-02-15T00:00:00Z\"/>"
                     "<bookmark href=\"" + url + "/ordinary.txt\" modified=\"2026-02-01T00:00:00Z\"/>"
                     "<bookmark href=\"" + url + "/victim-%EF%BF%BD.txt\" modified=\"2026-01-01T00:00:00Z\"/>"
                     "</xbel>");
