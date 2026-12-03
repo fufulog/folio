@@ -840,6 +840,78 @@ private slots:
         QVERIFY(QFile::exists(dir.filePath("img.jpg")));
     }
 
+    void fileOpsMoveAcrossDrivesPreservesModifiedTime()
+    {
+        QTemporaryDir from;
+        const auto otherDrive = elsewhere();
+        if (!otherDrive)
+            QSKIP("Needs a second drive.");
+
+        const QString file = from.filePath("notes.txt");
+        const QString folder = from.filePath("album");
+        const QString nested = folder + "/photo.txt";
+        QVERIFY(QDir().mkpath(folder));
+        write(file, "notes");
+        write(nested, "photo");
+
+        const timespec fileTimes[2] = {{0, UTIME_OMIT}, {981173106, 123456789}};
+        const timespec dirTimes[2] = {{0, UTIME_OMIT}, {1000000000, 234567890}};
+        QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(file).constData(), fileTimes, 0), 0);
+        QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(nested).constData(), fileTimes, 0), 0);
+        QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(folder).constData(), dirTimes, 0), 0);
+
+        struct stat fileBefore{}, dirBefore{};
+        QCOMPARE(::stat(QFile::encodeName(file).constData(), &fileBefore), 0);
+        QCOMPARE(::stat(QFile::encodeName(folder).constData(), &dirBefore), 0);
+
+        // Round-trip timestamps on the destination drive in case its clock
+        // granularity differs from the source filesystem.
+        const auto expectedTime = [&](const timespec &ts) {
+            QTemporaryFile probe(otherDrive->filePath("ts-XXXXXX"));
+            if (!probe.open())
+                return timespec{};
+            const timespec t[2] = {{0, UTIME_OMIT}, ts};
+            if (::futimens(probe.handle(), t) != 0)
+                return timespec{};
+            struct stat st{};
+            return ::fstat(probe.handle(), &st) == 0 ? st.st_mtim : timespec{};
+        };
+        const timespec expectedFile = expectedTime(fileBefore.st_mtim);
+        const timespec expectedDir = expectedTime(dirBefore.st_mtim);
+        QVERIFY(expectedFile.tv_sec > 0);
+        QVERIFY(expectedDir.tv_sec > 0);
+
+        // 1. Cross-drive copy keeps a fresh modification time.
+        const QString copyDest = otherDrive->filePath("copy-dest");
+        QVERIFY(QDir().mkpath(copyDest));
+        QString error;
+        QCOMPARE(FileOps::transfer({file}, copyDest, FileOps::Copy, &error), QStringList({"notes.txt"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        struct stat copiedStat{};
+        QCOMPARE(::stat(QFile::encodeName(copyDest + "/notes.txt").constData(), &copiedStat), 0);
+        QVERIFY(copiedStat.st_mtim.tv_sec > fileBefore.st_mtim.tv_sec);
+
+        // 2. Cross-drive move preserves modification times on files and folders.
+        const QString moveDest = otherDrive->filePath("move-dest");
+        QVERIFY(QDir().mkpath(moveDest));
+        QCOMPARE(FileOps::transfer({file, folder}, moveDest, FileOps::Move, &error),
+                 QStringList({"notes.txt", "album"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(file));
+        QVERIFY(!QFileInfo::exists(folder));
+
+        struct stat movedFile{}, movedNested{}, movedDir{};
+        QCOMPARE(::stat(QFile::encodeName(moveDest + "/notes.txt").constData(), &movedFile), 0);
+        QCOMPARE(::stat(QFile::encodeName(moveDest + "/album/photo.txt").constData(), &movedNested), 0);
+        QCOMPARE(::stat(QFile::encodeName(moveDest + "/album").constData(), &movedDir), 0);
+        QCOMPARE(movedFile.st_mtim.tv_sec, expectedFile.tv_sec);
+        QCOMPARE(movedFile.st_mtim.tv_nsec, expectedFile.tv_nsec);
+        QCOMPARE(movedNested.st_mtim.tv_sec, expectedFile.tv_sec);
+        QCOMPARE(movedNested.st_mtim.tv_nsec, expectedFile.tv_nsec);
+        QCOMPARE(movedDir.st_mtim.tv_sec, expectedDir.tv_sec);
+        QCOMPARE(movedDir.st_mtim.tv_nsec, expectedDir.tv_nsec);
+    }
+
     void fileOpsCopyAndMove()
     {
         QTemporaryDir from, to;

@@ -247,7 +247,7 @@ static bool writeAll(int fd, const char *data, qint64 size) {
 // QFile::copy, it never overwrites, and the copy gets the file's permissions:
 // it's made with them, so a private file is never open to others while it's
 // copied.
-static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) {
+static bool copyFile(const QString &from, const QString &to, bool move, FileOps::Job *job) {
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;
@@ -257,6 +257,8 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) 
     if (source < 0 || !in.open(source, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)
         || !out.open(QIODevice::WriteOnly | QIODevice::NewOnly, in.permissions()))
         return false;
+    struct stat sourceInfo{};
+    const bool keepMtime = move && ::fstat(in.handle(), &sourceInfo) == 0 && S_ISREG(sourceInfo.st_mode);
     bool kernel = true, ok = true;
     QByteArray buffer;
     for (;;) {
@@ -294,9 +296,15 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) 
         if (job)
             job->bytes += n;
     }
-    // Some drives (FAT) keep no permissions; the copy is still a copy.
-    if (ok)
+    // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
+    // updates; the moved/copied file is still kept.
+    if (ok) {
         out.setPermissions(in.permissions());
+        if (keepMtime) {
+            const timespec times[2] = {{0, UTIME_OMIT}, sourceInfo.st_mtim};
+            (void)::futimens(out.handle(), times);
+        }
+    }
     out.close();
     if (!ok)
         out.remove();
@@ -358,12 +366,17 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         }
         if (made)
             *made = true;
-        if (move)
+        if (move) {
+            if (known) {
+                const timespec times[2] = {{0, UTIME_OMIT}, was.st_mtim};
+                (void)::utimensat(AT_FDCWD, QFile::encodeName(to).constData(), times, AT_SYMLINK_NOFOLLOW);
+            }
             QFile::remove(from) ? went() : left();
+        }
         return true;
     }
     if (!info.isDir()) {
-        if (!copyFile(from, to, job)) {
+        if (!copyFile(from, to, move, job)) {
             // Stopped when asked: that's not a problem to report.
             if (!job || !job->cancelled)
                 *error = QObject::tr("Couldn't copy %1.").arg(info.fileName());
@@ -421,6 +434,10 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         }
         if (counter)
             counter->done.fetch_add(1);
+    }
+    if (known) {
+        const timespec times[2] = {{0, UTIME_OMIT}, was.st_mtim};
+        (void)::utimensat(AT_FDCWD, QFile::encodeName(to).constData(), times, AT_SYMLINK_NOFOLLOW);
     }
     QFile::setPermissions(to, info.permissions());
     // Only once it's empty: what turned up in it while the rest moved was
