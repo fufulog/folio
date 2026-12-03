@@ -480,12 +480,15 @@ private slots:
         Thumbnails thumbnails(dir.filePath("cache"), {dir.path()}, {}, 10000);
         ThumbnailProvider provider(&thumbnails);
         QList<QQuickImageResponse *> busy;
-        QList<int> finished(clips.size(), 0);
+        // Shared, not on the stack: if a check below fails and returns early, a
+        // finished() still queued for a cancelled response must not land in a
+        // later test and write into this function's dead frame.
+        const auto finished = std::make_shared<QList<int>>(clips.size(), 0);
         for (int i = 0; i < clips.size(); ++i) {
             const QString id = "128/1/application%2Fx-slow-cancel/"
                                + QString::fromUtf8(QUrl::toPercentEncoding(clips[i]));
             auto *r = provider.requestImageResponse(id, {});
-            QObject::connect(r, &QQuickImageResponse::finished, r, [&, i] { finished[i] = 1; });
+            QObject::connect(r, &QQuickImageResponse::finished, r, [finished, i] { (*finished)[i] = 1; });
             busy << r;
         }
         // Wait for a helper process to start and record its child PID. Only
@@ -517,7 +520,7 @@ private slots:
         QVERIFY(fast->errorString().isEmpty());
         fast->deleteLater();
 
-        QTRY_VERIFY(std::all_of(finished.begin(), finished.end(), [](int v) { return v == 1; }));
+        QTRY_VERIFY(std::all_of(finished->begin(), finished->end(), [](int v) { return v == 1; }));
         for (auto *r : busy)
             r->deleteLater();
         QTRY_VERIFY(ended(childPid));
@@ -588,6 +591,43 @@ private slots:
         QVERIFY2(timer.elapsed() < 500, qPrintable(QString("cached hit took %1 ms").arg(timer.elapsed())));
         QVERIFY(hit->errorString().isEmpty());
         hit->deleteLater();
+    }
+
+    void thumbnailResponsesFinishOnTheirOwnThread()
+    {
+        // Qt's pixmap reader deletes a response as soon as finished() reaches it,
+        // so emitting finished() from a pool thread let the response be freed
+        // under the emitting worker (#283).
+        QTemporaryDir dir;
+        const QString picture = dir.filePath("pic.png");
+        QImage img(64, 64, QImage::Format_RGB32);
+        img.fill(Qt::green);
+        QVERIFY(img.save(picture, "PNG"));
+        const QString note = dir.filePath("note.txt");
+        write(note, "hello world");
+
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.path()}, {}, 10000);
+        ThumbnailProvider provider(&thumbnails);
+        const QString encodedPic = QString::fromUtf8(QUrl::toPercentEncoding(picture));
+        const QString encodedNote = QString::fromUtf8(QUrl::toPercentEncoding(note));
+        const QStringList ids = {
+            "128/1/image%2Fpng/" + encodedPic,
+            "cached/128/128/1/" + encodedPic,
+            "sharp/512/1/image%2Fpng/" + encodedPic,
+            "page/128/1/ffffff/000000/" + encodedNote,
+            "unrecognized",
+        };
+        for (int round = 0; round < 50; ++round) {
+            for (const QString &id : ids) {
+                auto *r = provider.requestImageResponse(id, {});
+                const auto emittedOn = std::make_shared<QThread *>(nullptr);
+                QObject::connect(r, &QQuickImageResponse::finished, r,
+                                 [emittedOn] { *emittedOn = QThread::currentThread(); }, Qt::DirectConnection);
+                QObject::connect(r, &QQuickImageResponse::finished, r, &QObject::deleteLater);
+                QTRY_VERIFY(*emittedOn);
+                QCOMPARE(*emittedOn, QThread::currentThread());
+            }
+        }
     }
 
     void previewerPicksAViewerForEachType()
