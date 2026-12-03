@@ -247,7 +247,7 @@ static bool writeAll(int fd, const char *data, qint64 size) {
 // QFile::copy, it never overwrites, and the copy gets the file's permissions:
 // it's made with them, so a private file is never open to others while it's
 // copied.
-static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) {
+static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified = nullptr) {
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;
@@ -294,9 +294,15 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job) 
         if (job)
             job->bytes += n;
     }
-    // Some drives (FAT) keep no permissions; the copy is still a copy.
-    if (ok)
+    // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
+    // updates; the copy is still kept.
+    if (ok) {
         out.setPermissions(in.permissions());
+        if (modified) {
+            const timespec times[2] = {{0, UTIME_OMIT}, *modified};
+            (void)::futimens(out.handle(), times);
+        }
+    }
     out.close();
     if (!ok)
         out.remove();
@@ -374,7 +380,7 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         return true;
     }
     if (!info.isDir()) {
-        if (!copyFile(from, to, job)) {
+        if (!copyFile(from, to, job, known && S_ISREG(was.st_mode) ? &was.st_mtim : nullptr)) {
             // Stopped when asked: that's not a problem to report.
             if (!job || !job->cancelled)
                 *error = QObject::tr("Couldn't copy %1.").arg(info.fileName());
@@ -382,11 +388,8 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         }
         if (made)
             *made = true;
-        if (move) {
-            if (known && S_ISREG(was.st_mode))
-                setModifiedTime(to, was.st_mtim);
+        if (move)
             QFile::remove(from) ? went() : left();
-        }
         return true;
     }
     // A folder that can't be read would list as empty and be copied empty.
