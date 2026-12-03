@@ -8,6 +8,7 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QStringConverter>
 #include <QTimeZone>
 #include <QXmlStreamReader>
 #include <QUrl>
@@ -807,6 +808,15 @@ QString FolderModel::kindForMime(const QString &mime, const QString &extension) 
     return kind;
 }
 
+static QString exactFilename(const char *raw) {
+    // A lossy decode could give this entry another file's path. A leading
+    // U+FEFF is part of a filename, not an encoding marker.
+    using Flag = QStringConverter::Flag;
+    QStringDecoder decode(QStringDecoder::Utf8, Flag::Stateless | Flag::ConvertInitialBom);
+    const QString name = decode(QByteArrayView(raw));
+    return decode.hasError() ? QString() : name;
+}
+
 QString FolderModel::refinedKind(const QString &currentKind, const QString &sniffedMime, const QString &extension) {
     const QString sniffedKind = kindForMime(sniffedMime, extension);
     if (currentKind.isEmpty() || currentKind == QLatin1String("other") || currentKind == QLatin1String("text")
@@ -863,10 +873,12 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
             ::closedir(dir);
             return {};
         }
+        const QString name = exactFilename(raw);
+        if (name.isNull())
+            continue;
         struct stat st;
         int linkError = 0;
         const bool ok = statEntry(dfd, raw, &st, &linkError);
-        const QString name = QFile::decodeName(raw);
         entries.push_back(entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes, linkError));
     }
     ::closedir(dir);
@@ -1014,7 +1026,9 @@ QVector<FolderModel::Entry> FolderModel::search(const QString &root, const QStri
             const unsigned char dtype = ent->d_type;
             const bool definitelyDir = dtype == DT_DIR;
             const bool definitelyNonDir = dtype != DT_DIR && dtype != DT_LNK && dtype != DT_UNKNOWN;
-            const QString name = QFile::decodeName(raw);
+            const QString name = exactFilename(raw);
+            if (name.isNull())
+                continue;
 
             // Check name match before stating, when we know it's not a dir (or no ext: filter).
             bool statLoaded = false;
@@ -1192,8 +1206,13 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
                 const QDateTime modified = QDateTime::fromString(attrs.value("modified").toString(), Qt::ISODate);
                 if (!when.isValid() || (modified.isValid() && modified > when))
                     when = modified;
-                if (url.isLocalFile())
-                    used.push_back({url.toLocalFile(), when});
+                if (url.isLocalFile()) {
+                    // Fully decoded URLs can replace invalid percent-encoded
+                    // bytes with U+FFFD, pointing Recents at another item.
+                    const QByteArray raw = QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toLatin1());
+                    if (!raw.contains('\0') && QFile::encodeName(url.path(QUrl::FullyDecoded)) == raw)
+                        used.push_back({url.toLocalFile(), when});
+                }
             }
         }
     }
@@ -1274,7 +1293,9 @@ void FolderModel::summarize(Entry &entry, bool showHidden) {
         const QString ext = QString::fromLatin1(dot + 1).toLower();
         if (!pictures.contains(ext))
             continue;
-        const QString name = QFile::decodeName(raw);
+        const QString name = exactFilename(raw);
+        if (name.isNull())
+            continue;
         if (found == 0) {
             best[0] = name;
             found = 1;
