@@ -2295,6 +2295,7 @@ private slots:
                     property var pinned: []
                     property var views: []
                     property var devices: [
+                        { name: "USB Drive", path: "/run/media/me/USB", icon: "drive", release: "eject", free: 2 * 1024 * 1024 * 1024 },
                         { name: "Backup", path: "", icon: "drive", release: "", free: -1, volume: "/dev/sda1" }
                     ]
                     function mount(volume) { win.mountCalls = win.mountCalls.concat([volume]) }
@@ -2341,6 +2342,17 @@ private slots:
                 function makeEphemeralPane() { return paneFactory.createObject(win) }
                 function driveMenuLoader() {
                     return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith("DriveMenu.qml"))
+                }
+                function rowNamed(label) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === label && item.clicked)
+                            return item
+                        for (let i = 0; i < item.children.length; ++i)
+                            stack.push(item.children[i])
+                    }
+                    return null
                 }
             }
         )", QUrl::fromLocalFile(sourceFolder() + "/SidebarUnmountedDriveTest.qml"));
@@ -2419,12 +2431,49 @@ private slots:
         //    rather than matching the unmounted drive's empty path.
         leftPane->setProperty("currentPath", QString("/etc"));
         QCOMPARE(sidebar->property("activePath").toString(), QString());
-        sidebar->setProperty("cursor", 1);
+        sidebar->setProperty("cursor", 2);
         QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
         QCOMPARE(sidebar->property("cursor").toInt(), 0);
 
+        // 4b. Unmounted drives render dimmed with an "Unmounted" subtitle, unlike mounted drives.
+        auto rowNamed = [&](const QString &label) -> QQuickItem * {
+            QVariant out;
+            QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, label));
+            return out.value<QQuickItem *>();
+        };
+        QQuickItem *mountedRow = rowNamed("USB Drive");
+        QQuickItem *unmountedRow = rowNamed("Backup");
+        QVERIFY(mountedRow && unmountedRow);
+        QCOMPARE(mountedRow->property("dimmed").toBool(), false);
+        QVERIFY(mountedRow->property("detail").toString().contains("free"));
+        QCOMPARE(unmountedRow->property("dimmed").toBool(), true);
+        QCOMPARE(unmountedRow->property("detail").toString(), QString("Unmounted"));
+
+        auto labelColor = [](QQuickItem *row, const QString &text) -> QColor {
+            QQuickItem *label = findVisibleItem(row, [&](QQuickItem *it) {
+                return it->property("text").toString() == text && it->metaObject()->indexOfProperty("color") >= 0;
+            });
+            return label ? label->property("color").value<QColor>() : QColor();
+        };
+        auto glyphItem = [](QQuickItem *row) -> QQuickItem * {
+            return findVisibleItem(row, [](QQuickItem *it) {
+                return it->property("name").toString() == "drive";
+            });
+        };
+        QCOMPARE(labelColor(mountedRow, "USB Drive").rgba(), theme.foreground().rgba());
+        QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.secondaryForeground().rgba());
+        QQuickItem *mountedGlyph = glyphItem(mountedRow);
+        QQuickItem *unmountedGlyph = glyphItem(unmountedRow);
+        QVERIFY(mountedGlyph && unmountedGlyph);
+        QCOMPARE(mountedGlyph->opacity(), 1.0);
+        QCOMPARE(mountedGlyph->property("color").value<QColor>().rgba(), theme.foreground().rgba());
+        QVERIFY(unmountedGlyph->opacity() < 1.0);
+        QCOMPARE(unmountedGlyph->property("color").value<QColor>().rgba(), theme.secondaryForeground().rgba());
+
         // 5. DriveMenu on an unmounted drive hides Eject/Unmount and Format and invokes places.mount(volume).
-        sidebar->setProperty("cursor", sidebar->property("devicesAt").toInt());
+        sidebar->setProperty("cursor", sidebar->property("devicesAt").toInt() + 1);
+        QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.foreground().rgba());
+        QCOMPARE(unmountedGlyph->opacity(), 1.0);
         QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
         QVariant loaderVar;
         QVERIFY(QMetaObject::invokeMethod(root.get(), "driveMenuLoader", Q_RETURN_ARG(QVariant, loaderVar)));

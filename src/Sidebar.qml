@@ -261,6 +261,7 @@ Rectangle {
         id: row
         property string glyph
         property bool active: false
+        property bool dimmed: false
         // Position in `sidebar.rows`, so the keyboard highlight and scroll-into-view
         // stay inside the row instead of repeating on every section.
         property int rowIndex: -1
@@ -332,8 +333,9 @@ Rectangle {
             // over it. A plugin's mark can give the row an icon of its own.
             Glyph {
                 name: row.mark && row.mark.icon ? row.mark.icon : row.glyph
-                opacity: row.glyph ? 1 : 0
-                color: row.active ? theme.brightForeground : theme.foreground
+                opacity: !row.glyph ? 0 : row.dimmed && !row.hovered && !row.keyed ? 0.65 : 1
+                color: row.active ? theme.brightForeground
+                     : row.dimmed && !row.hovered && !row.keyed ? theme.secondaryForeground : theme.foreground
             }
             ColumnLayout {
                 Layout.fillWidth: true
@@ -345,7 +347,8 @@ Rectangle {
                     horizontalAlignment: Text.AlignLeft
                     text: row.text
                     elide: Text.ElideRight
-                    color: row.active ? theme.brightForeground : theme.foreground
+                    color: row.active ? theme.brightForeground
+                         : row.dimmed && !row.hovered && !row.keyed ? theme.secondaryForeground : theme.foreground
                 }
                 FolioText {
                     Layout.fillWidth: true
@@ -557,8 +560,8 @@ Rectangle {
                 }
             }
 
-            // Each drive says how much is free under its name, where there's
-            // room for it, and while it's hovered or has the keyboard its icon
+            // Each drive says how much is free under its name (or that it's
+            // unmounted), and while it's hovered or has the keyboard its icon
             // becomes the button that ejects it. Right-clicked, it has a menu
             // of what else can be done to it.
             SectionLabel { text: qsTr("Devices"); visible: places.devices.length > 0 }
@@ -574,9 +577,12 @@ Rectangle {
                     text: modelData.name
                     glyph: eject.visible ? "" : modelData.icon
                     active: !!modelData.path && sidebar.activePath === modelData.path
+                    dimmed: !!modelData.volume
                     onClicked: sidebar.openDrive(modelData)
                     detail: {
                         translator.language // Re-read when the language (and so its digits) changes.
+                        if (modelData.volume)
+                            return qsTr("Unmounted")
                         return modelData.free < 0 ? "" : Format.free(modelData.free)
                     }
                     TapHandler {
