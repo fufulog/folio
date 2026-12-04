@@ -25,8 +25,7 @@ Rectangle {
     enabled: !(pane && pane.asking)
     // A place picked here starts the columns at it, rather than at the folders above it.
     function go(path) {
-        if (target === mountingTarget)
-            clearMounting()
+        cancelPending(target)
         if (pane)
             pane.startAt(path)
         target.navigate(path)
@@ -35,21 +34,39 @@ Rectangle {
         if (pane)
             pane.focusView()
     }
-    // A drive listed but not mounted yet is mounted first, and opened once
-    // it is (where it lands is only known then), in the pane that asked for it.
-    property string mounting: ""
-    property var mountingPane: null
-    property var mountingTarget: null
-    function clearMounting() {
-        mounting = ""
-        mountingPane = null
-        mountingTarget = null
+    // Drives listed but not mounted yet are mounted first, and opened once
+    // they are (where they land is only known then), in the pane that asked
+    // for them unless it navigated elsewhere in the meantime.
+    property var pendingMounts: []
+    // A destroyed QObject held inside a plain JS object remains truthy in QML,
+    // while every property lookup on it returns undefined.
+    function live(obj) { return !!obj && obj.objectName !== undefined }
+    function cancelPending(forTarget) {
+        const kept = []
+        for (const m of pendingMounts) {
+            if (!live(m.target) || m.target === forTarget) {
+                if (live(m.target) && m.onLeft && m.target.pathChanged)
+                    m.target.pathChanged.disconnect(m.onLeft)
+            } else {
+                kept.push(m)
+            }
+        }
+        pendingMounts = kept
+    }
+    Component.onDestruction: {
+        for (const m of pendingMounts)
+            if (live(m.target) && m.onLeft && m.target.pathChanged)
+                m.target.pathChanged.disconnect(m.onLeft)
+        pendingMounts = []
     }
     function openDrive(drive) {
         if (drive.volume) {
-            mounting = drive.volume
-            mountingPane = pane
-            mountingTarget = target
+            cancelPending(target)
+            const t = target
+            const onLeft = () => cancelPending(t)
+            if (live(t) && t.pathChanged)
+                t.pathChanged.connect(onLeft)
+            pendingMounts = pendingMounts.concat([{ volume: drive.volume, pane: pane, target: t, onLeft: onLeft }])
             places.mount(drive.volume)
         } else {
             go(drive.path)
@@ -234,16 +251,29 @@ Rectangle {
         target: places
         function onFailed(message) { sidebar.target.showMessage(message) }
         function onMounted(volume, root) {
-            if (volume !== sidebar.mounting)
+            const kept = []
+            const matched = []
+            for (const m of sidebar.pendingMounts) {
+                if (!sidebar.live(m.target))
+                    continue
+                if (m.volume !== volume) {
+                    kept.push(m)
+                } else {
+                    if (m.onLeft && m.target.pathChanged)
+                        m.target.pathChanged.disconnect(m.onLeft)
+                    matched.push(m)
+                }
+            }
+            sidebar.pendingMounts = kept
+            if (!root)
                 return
-            const p = sidebar.mountingPane
-            const t = sidebar.mountingTarget
-            sidebar.clearMounting()
-            if (!root || !t)
-                return
-            if (p)
-                p.startAt(root)
-            t.navigate(root)
+            for (const m of matched) {
+                if (sidebar.live(m.target)) {
+                    if (sidebar.live(m.pane))
+                        m.pane.startAt(root)
+                    m.target.navigate(root)
+                }
+            }
         }
     }
 

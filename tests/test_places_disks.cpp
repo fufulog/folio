@@ -2340,6 +2340,7 @@ private slots:
                     pane: win.leftPane
                 }
                 function makeEphemeralPane() { return paneFactory.createObject(win) }
+                function pendingVolumes() { return sidebar.pendingMounts.map(m => m.volume) }
                 function driveMenuLoader() {
                     return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith("DriveMenu.qml"))
                 }
@@ -2373,22 +2374,48 @@ private slots:
         const QVariantMap unmountedDrive{
             {"name", "Backup"}, {"path", ""}, {"icon", "drive"}, {"release", ""}, {"free", -1}, {"volume", "/dev/sda1"}
         };
+        const QVariantMap secondUnmountedDrive{
+            {"name", "Archive"}, {"path", ""}, {"icon", "drive"}, {"release", ""}, {"free", -1}, {"volume", "/dev/sdb1"}
+        };
+        auto pendingVolumes = [&]() -> QStringList {
+            QVariant out;
+            QMetaObject::invokeMethod(root.get(), "pendingVolumes", Q_RETURN_ARG(QVariant, out));
+            return out.toStringList();
+        };
 
         // 1. Delayed mounted() navigates the requesting pane after sidebar.pane switches in split view,
         //    even if the other pane navigates from the sidebar while the mount is in flight.
         QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
         QCOMPARE(root->property("mountCalls").toStringList(), QStringList({"/dev/sda1"}));
-        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
         sidebar->setProperty("pane", QVariant::fromValue(rightPane));
         QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
-        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
         QVERIFY(QMetaObject::invokeMethod(places, "mounted",
                                           Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Backup")));
         QCOMPARE(leftPane->property("started").toStringList(), QStringList({"/run/media/me/Backup"}));
         QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
         QCOMPARE(rightPane->property("started").toStringList(), QStringList({"/tmp/home/Documents"}));
         QCOMPARE(rightPane->property("navigated").toStringList(), QStringList({"/tmp/home/Documents"}));
-        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QVERIFY(pendingVolumes().isEmpty());
+
+        // 1b. Concurrent mounts in two split panes stay independent and each opens in its own pane.
+        sidebar->setProperty("pane", QVariant::fromValue(leftPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        sidebar->setProperty("pane", QVariant::fromValue(rightPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, secondUnmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1", "/dev/sdb1"}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sdb1"), Q_ARG(QString, "/run/media/me/Archive")));
+        QCOMPARE(rightPane->property("navigated").toStringList(),
+                 QStringList({"/tmp/home/Documents", "/run/media/me/Archive"}));
+        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/BackupA")));
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA"}));
+        QVERIFY(pendingVolumes().isEmpty());
 
         // 2. Delayed mounted() does NOT hijack surviving pane when requesting pane is destroyed.
         QVariant ephemeralVar;
@@ -2397,7 +2424,7 @@ private slots:
         QVERIFY(ephemeralPane);
         sidebar->setProperty("pane", QVariant::fromValue(ephemeralPane.data()));
         QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
-        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
         sidebar->setProperty("pane", QVariant::fromValue(leftPane));
         QPointer<QObject> ephemeralBackend = ephemeralPane->property("paneBackend").value<QObject *>();
         QVERIFY(ephemeralBackend);
@@ -2406,26 +2433,45 @@ private slots:
         QVERIFY(ephemeralBackend.isNull());
         QVERIFY(QMetaObject::invokeMethod(places, "mounted",
                                           Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Backup2")));
-        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
-        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA"}));
+        QVERIFY(pendingVolumes().isEmpty());
 
-        // 3. Navigating elsewhere or empty-root mounted() clears mounting.
+        // 3. Navigating elsewhere (via Sidebar.go or directly on the pane's backend) or
+        //    empty-root mounted() cancels auto-open.
         QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
-        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
         QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
-        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QVERIFY(pendingVolumes().isEmpty());
         QVERIFY(QMetaObject::invokeMethod(places, "mounted",
                                           Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Late")));
         QCOMPARE(leftPane->property("navigated").toStringList(),
-                 QStringList({"/run/media/me/Backup", "/tmp/home/Documents"}));
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents"}));
+
+        // Direct backend navigation (even navigating away and back to the original folder)
+        // immediately cancels auto-open and prevents a late yank.
+        auto *leftBackend = leftPane->property("paneBackend").value<QObject *>();
+        QVERIFY(leftBackend);
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
+        QVERIFY(QMetaObject::invokeMethod(leftBackend, "navigate", Q_ARG(QVariant, QString("/tmp/direct"))));
+        QVERIFY(pendingVolumes().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(leftBackend, "navigate", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/TooLate")));
+        QVERIFY(pendingVolumes().isEmpty());
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents",
+                              "/tmp/direct", "/tmp/home/Documents"}));
 
         QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
-        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QCOMPARE(pendingVolumes(), QStringList({"/dev/sda1"}));
         QVERIFY(QMetaObject::invokeMethod(places, "mounted",
                                           Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "")));
-        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QVERIFY(pendingVolumes().isEmpty());
         QCOMPARE(leftPane->property("navigated").toStringList(),
-                 QStringList({"/run/media/me/Backup", "/tmp/home/Documents"}));
+                 QStringList({"/run/media/me/Backup", "/run/media/me/BackupA", "/tmp/home/Documents",
+                              "/tmp/direct", "/tmp/home/Documents"}));
 
         // 4. focusSidebar() stays on index 0 when activePath is empty (e.g. viewing /etc),
         //    rather than matching the unmounted drive's empty path.
