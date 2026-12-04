@@ -661,6 +661,122 @@ private slots:
         QCOMPARE(FileOps::foldHandlerRepeats({other, writer, twin}), QVariantList({other, writer, twin}));
     }
 
+    void fileOpsAllAppsListsLaunchableFileHandlers()
+    {
+        // GLib caches XDG_DATA_HOME/XDG_DATA_DIRS once per process, so run the
+        // assertions in a child copy of this test binary with an isolated XDG
+        // tree containing only synthetic .desktop entries.
+        const QString isolatedDir = qEnvironmentVariable("FOLIO_TEST_ALL_APPS_DIR");
+        if (isolatedDir.isEmpty()) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString home = dir.filePath("home");
+            const QString config = dir.filePath("config");
+            const QString dataHome = dir.filePath("data-home");
+            const QString dataSys = dir.filePath("data-sys");
+            const QString bin = dir.filePath("bin");
+            for (const QString &sub : {home + "/.local/state/omarchy/defaults", config,
+                                       dataHome + "/applications", dataSys + "/applications", bin})
+                QVERIFY(QDir().mkpath(sub));
+            for (const char *exe : {"tool", "nvim"}) {
+                const QString p = bin + "/" + exe;
+                write(p, "#!/bin/sh\n");
+                QVERIFY(QFile::setPermissions(p, QFile::ReadOwner | QFile::ExeOwner));
+            }
+            write(home + "/.local/state/omarchy/defaults/editor", "nvim\n");
+            write(dir.filePath("note.txt"), "hello\n");
+
+            const QString tool = bin + "/tool";
+            const QString nvim = bin + "/nvim";
+            const auto desktop = [&](const QString &base, const QString &id, const QString &body) {
+                write(base + "/applications/" + id, "[Desktop Entry]\nType=Application\n" + body.toUtf8());
+            };
+            desktop(dataSys, "omarchy-launch-editor.desktop",
+                    "Name=Editor\nNoDisplay=true\nExec=" + tool + " %F\nMimeType=text/plain;\n");
+            desktop(dataSys, "nvim.desktop",
+                    "Name=Neovim\nExec=" + nvim + " %F\nMimeType=text/plain;\n");
+            desktop(dataSys, "file-one.desktop", "Name=Alpha File\nExec=" + tool + " %f\n");
+            desktop(dataSys, "files-many.desktop", "Name=Beta Files\nExec=" + tool + " %F\n");
+            desktop(dataSys, "uri-one.desktop", "Name=Gamma URI\nExec=" + tool + " %u\n");
+            desktop(dataSys, "uris-many.desktop", "Name=Delta URIs\nExec=" + tool + " %U\n");
+            desktop(dataSys, "no-args.desktop", "Name=Calculator\nExec=" + tool + "\n");
+            desktop(dataSys, "nodisplay.desktop", "Name=Secret Tool\nExec=" + tool + " %f\nNoDisplay=true\n");
+            desktop(dataSys, "hidden.desktop", "Name=Removed Tool\nExec=" + tool + " %f\nHidden=true\n");
+            desktop(dataSys, "dupe.desktop", "Name=System Dupe\nExec=" + tool + " %f\n");
+            desktop(dataHome, "dupe.desktop", "Name=User Dupe\nExec=" + tool + " %f\n");
+            desktop(dataSys, "claimed.desktop",
+                    "Name=Zeta Claimed\nExec=" + tool + " %f\nMimeType=text/plain;\n");
+            desktop(dataSys, "claimed-mid.desktop",
+                    "Name=Middle Claimed\nExec=" + tool + " %f\nMimeType=text/plain;\n");
+            // Put claimed.desktop first in mimeinfo.cache (and out of alphabetical
+            // order before claimed-mid.desktop) so the configured default in
+            // mimeapps.list differs from the fallback and sorting is exercised.
+            write(dataSys + "/applications/mimeinfo.cache",
+                  "[MIME Cache]\ntext/plain=claimed.desktop;claimed-mid.desktop;omarchy-launch-editor.desktop;nvim.desktop;\n");
+            // FolioTestBase::init() replaces XDG_CONFIG_HOME per slot, so place
+            // mimeapps.list under XDG_DATA_HOME/applications/ where GIO reads it.
+            write(dataHome + "/applications/mimeapps.list",
+                  "[Default Applications]\ntext/plain=omarchy-launch-editor.desktop;\n");
+
+            QProcess proc;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home);
+            env.insert("PATH", bin);
+            env.insert("XDG_CONFIG_HOME", config);
+            env.insert("XDG_DATA_HOME", dataHome);
+            env.insert("XDG_DATA_DIRS", dataSys);
+            env.insert("FOLIO_TEST_ALL_APPS_DIR", dir.path());
+            env.insert("QT_QPA_PLATFORM", "offscreen");
+            env.insert("QT_QPA_PLATFORMTHEME", "generic");
+            proc.setProcessEnvironment(env);
+            proc.start(QCoreApplication::applicationFilePath(), {"fileOpsAllAppsListsLaunchableFileHandlers"});
+            QVERIFY2(proc.waitForFinished(10000), "isolated allApps child timed out");
+            const QByteArray out = proc.readAllStandardOutput() + proc.readAllStandardError();
+            QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+            QVERIFY2(proc.exitCode() == 0, out.constData());
+            return;
+        }
+
+        const auto namesOf = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &v : list)
+                out << v.toMap().value("name").toString();
+            return out;
+        };
+        const auto idsOf = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &v : list)
+                out << v.toMap().value("id").toString();
+            return out;
+        };
+
+        FileOps ops;
+        // Plain allApps(): includes %f/%F/%u/%U, excludes NoDisplay/Hidden and
+        // non-file apps, deduplicates across XDG_DATA_HOME/XDG_DATA_DIRS, sorted.
+        const QVariantList base = ops.allApps();
+        QCOMPARE(namesOf(base), QStringList({"Alpha File", "Beta Files", "Delta URIs", "Gamma URI",
+                                             "Middle Claimed", "Neovim", "User Dupe", "Zeta Claimed"}));
+        QCOMPARE(idsOf(base), QStringList({"file-one.desktop", "files-many.desktop", "uris-many.desktop",
+                                           "uri-one.desktop", "claimed-mid.desktop", "nvim.desktop",
+                                           "dupe.desktop", "claimed.desktop"}));
+
+        // Combined allApps(path, mime): default on top, then other apps claiming
+        // the type sorted by name, followed by remaining apps by name, folding
+        // Neovim into Omarchy's default editor handler instead of listing it twice.
+        const QString note = QDir(isolatedDir).filePath("note.txt");
+        const QVariantList forText = ops.allApps(note, "text/plain");
+        QCOMPARE(namesOf(forText), QStringList({"Neovim", "Middle Claimed", "Zeta Claimed", "Alpha File",
+                                                "Beta Files", "Delta URIs", "Gamma URI", "User Dupe"}));
+        QCOMPARE(idsOf(forText), QStringList({"omarchy-launch-editor.desktop", "claimed-mid.desktop",
+                                              "claimed.desktop", "file-one.desktop", "files-many.desktop",
+                                              "uris-many.desktop", "uri-one.desktop", "dupe.desktop"}));
+        QVERIFY(forText.first().toMap().value("isDefault").toBool());
+        QVERIFY(!forText.at(1).toMap().value("isDefault").toBool());
+
+        // For an unclaimed type with no default, every visible file handler stays.
+        QCOMPARE(idsOf(ops.allApps(note, "application/octet-stream")), idsOf(base));
+    }
+
     void fileOpsMakesFilesExecutable()
     {
         // Run is allowed for whoever may read, and taken away from
@@ -838,6 +954,83 @@ private slots:
         QVERIFY(QFileInfo(dir.filePath("Album")).isDir());
         QCOMPARE(ops.rename(dir.filePath("IMG.JPG"), "img.jpg"), QString());
         QVERIFY(QFile::exists(dir.filePath("img.jpg")));
+    }
+
+    void fileOpsMoveAcrossDrivesPreservesModifiedTime()
+    {
+        const auto other = elsewhere();
+        if (!other)
+            QSKIP("Needs a second drive.");
+
+        const auto setMtime = [](const QString &path, time_t sec) {
+            const timespec times[2] = {{0, UTIME_OMIT}, {sec, 0}};
+            return ::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), times, AT_SYMLINK_NOFOLLOW) == 0;
+        };
+        const auto mtime = [](const QString &path) {
+            struct stat st{};
+            return ::lstat(QFile::encodeName(path).constData(), &st) == 0 ? st.st_mtim.tv_sec : time_t(-1);
+        };
+
+        QTemporaryDir from;
+        const QString file = from.filePath("notes.txt");
+        const QString folder = from.filePath("album");
+        const QString nested = folder + "/photo.txt";
+        const QString target = from.filePath("target.txt");
+        const QString link = from.filePath("shortcut");
+        QVERIFY(QDir().mkpath(folder));
+        write(file, "notes");
+        write(nested, "photo");
+        write(target, "linked");
+        QVERIFY(QFile::link(target, link));
+
+        constexpr time_t fileTime = 981173106;
+        constexpr time_t dirTime = 1000000000;
+        constexpr time_t linkTime = 990000000;
+        constexpr time_t targetTime = 970000000;
+        QVERIFY(setMtime(file, fileTime));
+        QVERIFY(setMtime(nested, fileTime));
+        QVERIFY(setMtime(folder, dirTime));
+        QVERIFY(setMtime(target, targetTime));
+        QVERIFY(setMtime(link, linkTime));
+
+        // Copying across drives leaves fresh modification times.
+        const QString copyDest = other->filePath("copy-dest");
+        QVERIFY(QDir().mkpath(copyDest));
+        QString error;
+        QCOMPARE(FileOps::transfer({file, folder, link}, copyDest, FileOps::Copy, &error),
+                 QStringList({"notes.txt", "album", "shortcut"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(mtime(copyDest + "/notes.txt") > fileTime);
+        QVERIFY(mtime(copyDest + "/album/photo.txt") > fileTime);
+        QVERIFY(mtime(copyDest + "/album") > dirTime);
+        QVERIFY(mtime(copyDest + "/shortcut") > linkTime);
+        QCOMPARE(mtime(target), targetTime);
+
+        const bool fileTimesWork = setMtime(copyDest + "/notes.txt", fileTime);
+        const bool dirTimesWork = setMtime(copyDest + "/album", dirTime);
+        const bool linkTimesWork = setMtime(copyDest + "/shortcut", linkTime);
+
+        // Moving across drives keeps modification times where the drive allows it.
+        const QString moveDest = other->filePath("move-dest");
+        QVERIFY(QDir().mkpath(moveDest));
+        QCOMPARE(FileOps::transfer({file, folder, link}, moveDest, FileOps::Move, &error),
+                 QStringList({"notes.txt", "album", "shortcut"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(file));
+        QVERIFY(!QFileInfo::exists(folder));
+        QVERIFY(!QFileInfo(link).isSymLink());
+        QCOMPARE(contents(moveDest + "/notes.txt"), QByteArray("notes"));
+        QCOMPARE(contents(moveDest + "/album/photo.txt"), QByteArray("photo"));
+        QCOMPARE(QFileInfo(moveDest + "/shortcut").symLinkTarget(), target);
+        QCOMPARE(mtime(target), targetTime);
+        if (fileTimesWork) {
+            QCOMPARE(mtime(moveDest + "/notes.txt"), fileTime);
+            QCOMPARE(mtime(moveDest + "/album/photo.txt"), fileTime);
+        }
+        if (dirTimesWork)
+            QCOMPARE(mtime(moveDest + "/album"), dirTime);
+        if (linkTimesWork)
+            QCOMPARE(mtime(moveDest + "/shortcut"), linkTime);
     }
 
     void fileOpsCopyAndMove()
@@ -1444,6 +1637,119 @@ private slots:
         QCOMPARE(done.count(), 2);
         QCOMPARE(done.takeFirst().at(1).toString(), QString("Untitled Folder"));
         QCOMPARE(done.takeFirst().at(1).toString(), QString("Untitled Folder 2"));
+    }
+
+    void folderSkipsLossyNonUtf8FilenameAliases()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("victim-")) + '\xff';
+        const QString valid = dir.filePath("victim-\uFFFD");
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        write(valid, "valid sentinel");
+
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.count(), 1);
+        const QString path = model.get(0).value("path").toString();
+        QCOMPARE(path, valid);
+        model.selectOnly(0);
+        const auto selected = model.selectedPaths();
+        QCOMPARE(selected, QStringList({valid}));
+        QVERIFY(FileOps().rename(selected.first(), "renamed").isEmpty());
+        QFile renamed(dir.filePath("renamed"));
+        QVERIFY(renamed.open(QIODevice::ReadOnly));
+        QCOMPARE(renamed.readAll(), QByteArray("valid sentinel"));
+        struct stat st{};
+        QCOMPARE(::lstat(raw.constData(), &st), 0);
+        QVERIFY(S_ISDIR(st.st_mode));
+    }
+
+    void folderKeepsLeadingBomInValidFilenamePaths()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString withBom = dir.filePath(QStringLiteral("\uFEFFname"));
+        const QString plain = dir.filePath("name");
+        const auto cleanup = qScopeGuard([&] { QFile::remove(withBom); });
+        write(withBom, "with BOM");
+        write(plain, "plain");
+        QVERIFY(QFile::exists(withBom));
+        QVERIFY(withBom != plain);
+        QStringList paths;
+        for (const auto &entry : FolderModel::list(dir.path(), false, "name", nullptr))
+            paths << entry.path;
+        QCOMPARE(paths.size(), 2);
+        QVERIFY(paths.contains(withBom));
+        QVERIFY(paths.contains(plain));
+    }
+
+    void folderSearchDoesNotDescendThroughFilenameAliases()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("parent-")) + '\xff';
+        const QString valid = dir.filePath("parent-\uFFFD");
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        QVERIFY(QDir().mkdir(valid));
+        write(valid + "/expected.txt", "valid sentinel");
+
+        const auto matches = FolderModel::search(dir.path(), "expected", false, "name");
+        QCOMPARE(matches.size(), 1);
+        QCOMPARE(matches.first().path, valid + "/expected.txt");
+        const auto parents = FolderModel::search(dir.path(), "parent", false, "name");
+        QCOMPARE(parents.size(), 1);
+        QCOMPARE(parents.first().path, valid);
+    }
+
+    void folderPeekUsesOnlyExactPicturePaths()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("a-")) + "\xff.png";
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        const QString valid = dir.filePath("a-\uFFFD.png");
+        write(valid, "x");
+        write(dir.filePath("b.png"), "x");
+
+        FolderModel::Entry entry;
+        entry.path = dir.path();
+        FolderModel::summarize(entry, false);
+        QCOMPARE(entry.itemCount, 2);
+        QCOMPARE(entry.peek, QStringList({valid, dir.filePath("b.png")}));
+        QCOMPARE(FolderModel::itemCount(dir.path(), false), 2);
+    }
+
+    void recentsDoNotResolveInvalidFilenameBytesToAnotherFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString valid = dir.filePath("victim-\uFFFD.txt");
+        write(valid, "x");
+        write(dir.filePath("ordinary.txt"), "x");
+        write(dir.filePath("local.txt"), "x");
+        const QByteArray url = QUrl::fromLocalFile(dir.path()).toEncoded();
+        const QByteArray encodedPath = QUrl::fromLocalFile(dir.path()).path(QUrl::FullyEncoded).toLatin1();
+        const QString xbel = dir.filePath("recently-used.xbel");
+        write(xbel, "<xbel>"
+                    "<bookmark href=\"file://tmp\" modified=\"2026-03-02T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/victim-%FF.txt\" modified=\"2026-03-01T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/ordinary.txt%00ignored\" modified=\"2026-02-15T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/ordinary.txt\" modified=\"2026-02-01T00:00:00Z\"/>"
+                    "<bookmark href=\"file://localhost" + encodedPath + "/local.txt\" modified=\"2026-01-15T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/victim-%EF%BF%BD.txt\" modified=\"2026-01-01T00:00:00Z\"/>"
+                    "</xbel>");
+
+        const auto entries = FolderModel::listRecent(xbel, false);
+        QCOMPARE(entries.size(), 3);
+        QCOMPARE(entries.at(0).path, dir.filePath("ordinary.txt"));
+        QCOMPARE(entries.at(1).path, dir.filePath("local.txt"));
+        QCOMPARE(entries.at(2).path, valid);
     }
 
     void recentsReadGtkRecentFiles()
@@ -3650,7 +3956,7 @@ private slots:
         QVERIFY2(QFileInfo::exists(path), qPrintable(path + " is missing"));
         const QSettings service(path, QSettings::IniFormat);
         QCOMPARE(service.value("D-BUS Service/Name").toString(), QString("org.freedesktop.FileManager1"));
-        QCOMPARE(service.value("D-BUS Service/Exec").toString(), QString("/usr/bin/folio"));
+        QCOMPARE(service.value("D-BUS Service/Exec").toString(), QString("/usr/bin/folio --file-manager-service"));
     }
 
     void backendReadsDetailsOffTheUiThread()
@@ -3814,7 +4120,7 @@ private slots:
         QVERIFY(service.open(QIODevice::ReadOnly));
         const QString body = QString::fromUtf8(service.readAll());
         QVERIFY(body.contains("Name=org.freedesktop.FileManager1"));
-        QVERIFY(body.contains("Exec=/usr/bin/folio"));
+        QVERIFY(body.contains("Exec=/usr/bin/folio --file-manager-service"));
 
         // ShowItems arriving for a file inside the folder currently loading
         // (e.g. cold launch on Home) must keep the pending selection until loaded.
@@ -4189,44 +4495,88 @@ private slots:
 
         Windows windows(&engine, &plugins);
         FileManager1 fm(&windows);
+        const auto opened = [&] {
+            QList<Backend *> backends;
+            for (QWindow *w : QGuiApplication::topLevelWindows())
+                if (qmlContext(w) && qmlContext(w)->engine() == &engine && w->isVisible())
+                    backends << qmlContext(w)->contextProperty("backend").value<Backend *>();
+            return backends;
+        };
         const auto closeWindows = qScopeGuard([&] {
             for (QWindow *w : QGuiApplication::topLevelWindows())
-                w->close();
-            QCoreApplication::processEvents();
+                if (qmlContext(w) && qmlContext(w)->engine() == &engine)
+                    w->close();
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         });
+
+        // Non-local URIs do not open a window.
+        fm.ShowItems({QStringLiteral("https://example.com/file.txt")}, {});
+        QCOMPARE(opened().size(), 0);
 
         // Cold ShowItems with a trailing slash opens the parent folder and selects "sub"
         // (not "aaa", the first alphabetical entry, and not descending into "sub").
         const QString subUri = QUrl::fromLocalFile(dir.filePath("sub")).toString();
         fm.ShowItems({subUri + "/"}, {});
-        Backend *backend = windows.latest();
-        QVERIFY(backend);
-        QCOMPARE(backend->path(), dir.path());
-        QTRY_VERIFY(!backend->folder()->loading());
+        QCOMPARE(opened().size(), 1);
+        Backend *first = windows.latest();
+        QVERIFY(first);
+        QCOMPARE(first->path(), dir.path());
+        QTRY_VERIFY(!first->folder()->loading());
         auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::topLevelWindows().last());
         QVERIFY(window);
         auto *pane = window->property("activePane").value<QQuickItem *>();
         QVERIFY(pane);
         QTRY_COMPARE(pane->property("current").toMap().value("name").toString(), QString("sub"));
 
-        // Warm ShowItems with multiple trailing slashes selects "sub" in the already-open parent.
-        QSignalSpy selectRequested(backend, &Backend::selectRequested);
-        fm.ShowItems({subUri + "///"}, {});
-        QCOMPARE(backend->path(), dir.path());
-        QCOMPARE(selectRequested.count(), 1);
-        QCOMPARE(selectRequested.last().at(0).toString(), QString("sub"));
-
-        // ShowFolders strips trailing slashes cleanly.
+        // Warm ShowItems and ShowFolders open new windows on the active workspace
+        // without navigating existing windows (#261).
         fm.ShowFolders({subUri + "/"}, {});
-        QCOMPARE(backend->path(), dir.filePath("sub"));
+        QCOMPARE(opened().size(), 2);
+        QCOMPARE(first->path(), dir.path());
+        QCOMPARE(windows.latest()->path(), dir.filePath("sub"));
+
+        fm.ShowItems({subUri + "///"}, {});
+        QCOMPARE(opened().size(), 3);
+        QCOMPARE(windows.latest()->path(), dir.path());
+        QTRY_COMPARE(windows.latest()->folder()->selectedPaths(), QStringList{dir.filePath("sub")});
 
         // Root `/` URI must not be stripped to empty in ShowItems or ShowFolders.
         fm.ShowItems({QStringLiteral("file:///")}, {});
-        QCOMPARE(backend->path(), QString("/"));
-        QCOMPARE(backend->takeSelection(), QString());
+        QCOMPARE(opened().size(), 4);
+        QCOMPARE(windows.latest()->path(), QString("/"));
+        QCOMPARE(windows.latest()->takeSelection(), QString());
 
         fm.ShowFolders({QStringLiteral("file:///")}, {});
-        QCOMPARE(backend->path(), QString("/"));
+        QCOMPARE(opened().size(), 5);
+        QCOMPARE(windows.latest()->path(), QString("/"));
+
+        // A stale/deleted folder URI opens Home with the error banner instead
+        // of leaving a blank window with no folder loaded.
+        fm.ShowFolders({QUrl::fromLocalFile(dir.filePath("gone-folder")).toString()}, {});
+        QCOMPARE(opened().size(), 6);
+        QCOMPARE(windows.latest()->path(), QDir::homePath());
+        QVERIFY(!windows.latest()->message().isEmpty());
+
+        // ShowItems on a hidden dotfile enables hidden files in the new window
+        // so the requested item is listed and selected.
+        write(dir.filePath(".secret"), "s");
+        fm.ShowItems({QUrl::fromLocalFile(dir.filePath(".secret")).toString()}, {});
+        QCOMPARE(opened().size(), 7);
+        QVERIFY(windows.latest()->folder()->showHidden());
+        QTRY_COMPARE(windows.latest()->folder()->selectedPaths(), QStringList{dir.filePath(".secret")});
+
+        // Cold `--file-manager-service` startup exits non-zero without opening
+        // a Home window when the session bus is unavailable.
+        QProcess proc;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("DBUS_SESSION_BUS_ADDRESS"), QString());
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        proc.setProcessEnvironment(env);
+        proc.start(QCoreApplication::applicationDirPath() + QStringLiteral("/folio"),
+                   {QStringLiteral("--file-manager-service")});
+        QVERIFY(proc.waitForFinished(5000));
+        QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(proc.exitCode(), 1);
 
         // A failed showFolder preserves pending item selection; a successful
         // showFolder (including root `/`) clears it.
@@ -4243,13 +4593,6 @@ private slots:
         pending.showFolder(QStringLiteral("/"));
         QCOMPARE(pending.path(), QString("/"));
         QCOMPARE(pending.takeSelection(), QString());
-
-        // Cold ShowItems for root `/` opens `/` directly without an empty-path error.
-        window->close();
-        QTRY_VERIFY(windows.latest() == nullptr);
-        fm.ShowItems({QStringLiteral("file:///")}, {});
-        QVERIFY(windows.latest());
-        QCOMPARE(windows.latest()->path(), QString("/"));
     }
 
     void folderModelQmlInitLoadsOnceWithFullCacheKey()
@@ -4300,6 +4643,196 @@ private slots:
         QTRY_VERIFY(!model->loading());
         QCOMPARE(obj->property("loadedCount").toInt(), 2);
         QCOMPARE(model->rowCount(), 2);
+    }
+
+    void fileOpsFolderCopyReportsByteProgress()
+    {
+        QTemporaryDir from, to;
+        QVERIFY(from.isValid() && to.isValid());
+        QVERIFY(QDir(from.path()).mkpath("bios"));
+        QVERIFY(QDir(from.path()).mkpath("roms/sub"));
+        write(from.filePath("bios/a.bin"), QByteArray(4000, 'a'));
+        write(from.filePath("roms/sub/b.bin"), QByteArray(6000, 'b'));
+        // Symlink loop inside a copied folder must not hang sizing or inflate totalBytes.
+        QVERIFY(QFile::link(from.filePath("roms"), from.filePath("roms/loop")));
+
+        // Direct transfer() measures nested folder bytes without following symlinks.
+        {
+            FileOps::Job job;
+            QString error;
+            const QStringList made = FileOps::transfer({from.filePath("bios"), from.filePath("roms")}, to.path(),
+                                                       FileOps::Copy, &error, {}, &job);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(made, QStringList({"bios", "roms"}));
+            QCOMPARE(job.totalBytes.load(), qint64(10000));
+            QCOMPARE(job.bytes.load(), qint64(10000));
+        }
+
+        // Skipped clashes are excluded from totalBytes.
+        {
+            FileOps::Job job;
+            QString error;
+            const QHash<QString, FileOps::Choice> choices{{from.filePath("bios"), FileOps::Skip},
+                                                          {from.filePath("roms"), FileOps::KeepBoth}};
+            const QStringList made = FileOps::transfer({from.filePath("bios"), from.filePath("roms")}, to.path(),
+                                                       FileOps::Copy, &error, choices, &job);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(made.size(), 1);
+            QCOMPARE(job.totalBytes.load(), qint64(6000));
+            QCOMPARE(job.bytes.load(), qint64(6000));
+        }
+
+        // Same-drive move renames in place without scanning, while a fallback copy
+        // measures bytes and honours cancellation before creating the destination.
+        {
+            QTemporaryDir mvFrom, mvTo;
+            QVERIFY(QDir(mvFrom.path()).mkpath("folder"));
+            write(mvFrom.filePath("folder/data.bin"), QByteArray(5000, 'm'));
+            FileOps::Job job;
+            QString error;
+            const QStringList made = FileOps::transfer({mvFrom.filePath("folder")}, mvTo.path(), FileOps::Move, &error, {}, &job);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(made, QStringList({"folder"}));
+            QCOMPARE(job.totalBytes.load(), qint64(0));
+            QCOMPARE(job.bytes.load(), qint64(0));
+
+            FileOps::drivesRefuseNoReplace = true;
+            const auto restoreFlag = qScopeGuard([] { FileOps::drivesRefuseNoReplace = false; });
+            FileOps::Job fallbackJob;
+            const QStringList movedBack = FileOps::transfer({mvTo.filePath("folder")}, mvFrom.path(), FileOps::Move, &error, {}, &fallbackJob);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(movedBack, QStringList({"folder"}));
+            QCOMPARE(fallbackJob.totalBytes.load(), qint64(5000));
+            QCOMPARE(fallbackJob.bytes.load(), qint64(5000));
+
+            FileOps::Job cancelledJob;
+            cancelledJob.cancelled = true;
+            const QStringList none = FileOps::transfer({mvFrom.filePath("folder")}, mvTo.path(), FileOps::Move, &error, {}, &cancelledJob);
+            QVERIFY(none.isEmpty());
+            QVERIFY(!QFileInfo::exists(mvTo.filePath("folder")));
+        }
+
+        // Copying two folders reports byte progress and a determinate fraction instead
+        // of sticking on "Copying 2 of 2 items…".
+        {
+            QTemporaryDir liveTo;
+            const QByteArray pipe = QFile::encodeName(from.filePath("roms/pipe"));
+            QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
+            const auto removePipe = qScopeGuard([&] { QFile::remove(from.filePath("roms/pipe")); });
+
+            FileOps ops;
+            QCOMPARE(ops.progress(), qreal(-1));
+            ops.copy({from.filePath("bios"), from.filePath("roms")});
+            ops.paste(liveTo.path());
+
+            int writer = -1;
+            const auto finish = qScopeGuard([&] {
+                if (writer >= 0)
+                    close(writer);
+                QTRY_VERIFY(ops.busy().isEmpty());
+            });
+            QVERIFY(QTest::qWaitFor([&] { return (writer = open(pipe.constData(), O_WRONLY | O_NONBLOCK)) >= 0; }));
+            QTRY_VERIFY(ops.progress() >= 0.4 && ops.progress() <= 1.0);
+            QVERIFY2(ops.busy().startsWith(QStringLiteral("Copying 2 items:")), qPrintable(ops.busy()));
+            QVERIFY2(ops.busy().contains(QStringLiteral(" of ")), qPrintable(ops.busy()));
+
+            close(std::exchange(writer, -1));
+            QTRY_VERIFY(ops.busy().isEmpty());
+            QCOMPARE(ops.progress(), qreal(-1));
+        }
+
+        // Copying a single folder reports its name and byte progress.
+        {
+            QTemporaryDir oneFrom, oneTo;
+            QVERIFY(QDir(oneFrom.path()).mkpath("huge/sub"));
+            write(oneFrom.filePath("huge/sub/data.bin"), QByteArray(8000, 'h'));
+            const QByteArray pipe = QFile::encodeName(oneFrom.filePath("huge/pipe"));
+            QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
+
+            FileOps ops;
+            ops.copy({oneFrom.filePath("huge")});
+            ops.paste(oneTo.path());
+
+            int writer = -1;
+            const auto finish = qScopeGuard([&] {
+                if (writer >= 0)
+                    close(writer);
+                QTRY_VERIFY(ops.busy().isEmpty());
+            });
+            QVERIFY(QTest::qWaitFor([&] { return (writer = open(pipe.constData(), O_WRONLY | O_NONBLOCK)) >= 0; }));
+            QCOMPARE(::write(writer, "1234", 4), 4);
+            QTRY_VERIFY(ops.progress() > 0.0 && ops.progress() <= 1.0);
+            QVERIFY2(ops.busy().startsWith(QStringLiteral("Copying huge:")), qPrintable(ops.busy()));
+            QVERIFY2(ops.busy().contains(QStringLiteral(" of ")), qPrintable(ops.busy()));
+
+            close(std::exchange(writer, -1));
+            QTRY_VERIFY(ops.busy().isEmpty());
+            QCOMPARE(ops.progress(), qreal(-1));
+        }
+    }
+
+    void fileOpsDeleteRunsBesideAnActiveCopy()
+    {
+        QTemporaryDir data, from, to;
+        QVERIFY(data.isValid() && from.isValid() && to.isValid());
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+
+        QVERIFY(QDir(from.path()).mkpath("huge"));
+        QVERIFY(QDir(from.path()).mkpath("other"));
+        QVERIFY(QDir(from.path()).mkpath("permanent"));
+        write(from.filePath("huge/data.bin"), QByteArray(4000, 'a'));
+        write(from.filePath("other/note.txt"), "trash me");
+        write(from.filePath("permanent/old.txt"), "delete me");
+        const QByteArray pipe = QFile::encodeName(from.filePath("huge/pipe"));
+        QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
+
+        FileOps ops;
+        QSignalSpy failed(&ops, &FileOps::failed);
+        QSignalSpy finished(&ops, &FileOps::jobFinished);
+
+        ops.copy({from.filePath("huge")});
+        ops.paste(to.path());
+        int writer = -1;
+        const auto cleanup = qScopeGuard([&] {
+            if (writer >= 0)
+                close(writer);
+            QTRY_VERIFY(ops.busy().isEmpty());
+        });
+        QVERIFY(QTest::qWaitFor([&] { return (writer = open(pipe.constData(), O_WRONLY | O_NONBLOCK)) >= 0; }));
+
+        // Trashing and permanently deleting other folders succeed while the copy runs.
+        ops.trash({from.filePath("other")});
+        ops.deleteForever({from.filePath("permanent")});
+        QTRY_VERIFY(!QFileInfo::exists(from.filePath("other")));
+        QTRY_VERIFY(!QFileInfo::exists(from.filePath("permanent")));
+        QTRY_VERIFY(finished.count() >= 2);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(!ops.busy().isEmpty());
+
+        // Deleting the folder currently being copied is refused.
+        ops.trash({from.filePath("huge")});
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(failed.last().first().toString(), QString("Try again once the work under way is done."));
+
+        close(std::exchange(writer, -1));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(QFile::exists(to.filePath("huge/data.bin")));
+
+        // Another pane cannot delete a source reserved by a pending clash dialog.
+        QTemporaryDir clashFrom, clashTo;
+        write(clashFrom.filePath("dup.txt"), "new");
+        write(clashTo.filePath("dup.txt"), "old");
+        FileOps otherPane;
+        QSignalSpy otherFailed(&otherPane, &FileOps::failed);
+        ops.copy({clashFrom.filePath("dup.txt")});
+        ops.paste(clashTo.path());
+        QVERIFY(!ops.clash().isEmpty());
+        otherPane.trash({clashFrom.filePath("dup.txt")});
+        QCOMPARE(otherFailed.count(), 1);
+        QCOMPARE(otherFailed.last().first().toString(), QString("Try again once the work under way is done."));
+        QVERIFY(QFile::exists(clashFrom.filePath("dup.txt")));
+        ops.dropClash();
     }
 };
 

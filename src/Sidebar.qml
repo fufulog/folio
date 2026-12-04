@@ -175,6 +175,31 @@ Rectangle {
         function onRenameRequested(path) { if (sidebar.pane) sidebar.pane.renameFolder(path) }
         function onDeleteRequested(path) { if (sidebar.pane) sidebar.pane.confirmDelete([path]) }
         function onTrashRequested(path) { sidebar.targetFileOps.trash([path]) }
+        function onMovePinRequested(path, destination) { sidebar.movePin(path, destination) }
+    }
+
+    property Item draggedPin: null
+    function pinAt(scenePosition) {
+        if (!flick.contains(flick.mapFromItem(null, scenePosition)))
+            return null
+        const y = column.mapFromItem(null, scenePosition).y
+        for (let i = 0; i < pinRows.count; ++i) {
+            const row = pinRows.itemAt(i)
+            if (!row)
+                continue
+            const bottom = row.y + row.height + (i + 1 < pinRows.count ? column.spacing : 0)
+            if (y >= row.y && y < bottom)
+                return row
+        }
+        return null
+    }
+    function movePin(path, destination) {
+        const keepCursor = cursor >= pinnedAt && cursor < viewsAt && rows[cursor]?.path === path
+        if (!places.movePin(path, destination) || !keepCursor)
+            return
+        const at = places.pinned.findIndex(pin => pin.path === path)
+        if (at >= 0)
+            cursor = pinnedAt + at
     }
 
     Loader {
@@ -203,8 +228,8 @@ Rectangle {
         return best
     }
 
-    // A drive that couldn't be let go of or mounted says why where the files
-    // are; an unmounted one picked here opens in the pane that asked for it.
+    // Sidebar operations report their failures where the files are; an
+    // unmounted drive picked here opens in the pane that asked for it.
     Connections {
         target: places
         function onFailed(message) { sidebar.target.showMessage(message) }
@@ -394,6 +419,7 @@ Rectangle {
         anchors.bottomMargin: viewButtons.item ? viewButtons.implicitHeight + viewButtons.anchors.bottomMargin * 2 : 0
         contentHeight: column.implicitHeight + 20 + fade.height
         clip: true
+        acceptedButtons: Qt.NoButton
         boundsBehavior: Flickable.StopAtBounds
 
         ColumnLayout {
@@ -452,6 +478,33 @@ Rectangle {
                     onClicked: sidebar.go(modelData.path)
                     dismissText: qsTr("Unpin")
                     onDismissed: places.unpin(pinRow.modelData.path)
+
+                    readonly property Item pinOver: pinDrag.active ? sidebar.pinAt(pinDrag.centroid.scenePosition) : null
+                    opacity: pinDrag.active ? 0.5 : 1
+                    DragHandler {
+                        id: pinDrag
+                        enabled: places.pinned.length > 1
+                        target: null
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        cursorShape: Qt.ClosedHandCursor
+                        onActiveChanged: sidebar.draggedPin = active ? pinRow : null
+                        onGrabChanged: (transition, point) => {
+                            if (transition !== PointerDevice.UngrabExclusive)
+                                return
+                            const destination = sidebar.pinAt(point.scenePosition)
+                            // Reordering replaces the rows after the grab is released.
+                            if (destination && destination !== pinRow)
+                                Qt.callLater(sidebar.movePin, pinRow.modelData.path, destination.modelData.path)
+                        }
+                    }
+                    Rectangle {
+                        visible: sidebar.draggedPin !== null && sidebar.draggedPin !== pinRow
+                                 && sidebar.draggedPin.pinOver === pinRow
+                        width: parent.width
+                        height: 2
+                        y: visible && sidebar.draggedPin.index < pinRow.index ? parent.height - height : 0
+                        color: theme.accent
+                    }
                     TapHandler {
                         acceptedButtons: Qt.RightButton
                         onTapped: (point) => sidebar.showPlaceMenu(pinRow.modelData, true, null, point.scenePosition)
