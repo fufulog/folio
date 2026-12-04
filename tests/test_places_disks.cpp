@@ -493,10 +493,12 @@ private slots:
                 property var views: []
                 property var devices: []
                 signal failed(string message)
+                signal mounted(string volume, string root)
                 function unpin(path) {}
                 function hideFromHome(path) {}
                 function pin(path) { return "" }
                 function eject(path) {}
+                function mount(volume) {}
                 function reset() {
                     places = [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
                     pinned = [{ name: "Work", path: "/tmp/work", icon: "folder" }]
@@ -771,22 +773,37 @@ private slots:
 
     void unmountedDrivesListedAfterMountedOnes()
     {
-        // A second internal partition nobody mounted is listed to mount,
-        // with no path and nothing free; one mounted already isn't again.
+        // A second internal partition nobody mounted is listed to mount after
+        // mounted ones, with no path and nothing free; mounted, duplicate,
+        // system, loop, zram and non-block volumes are excluded.
         Places::Mount data{"/run/media/me/LinuxD", "/dev/nvme0n1p8", "ext4", "LinuxD"};
         data.canUnmount = true;
-        const auto mounted = Places::physicalDrives({data}, "/dev/mapper/root");
-        const auto drives = Places::unmountedDrives(
-            {{"/dev/nvme0n1p8", "LinuxD"}, {"/dev/sda1", "Backup"}, {"/dev/sdb1", ""}, {"/dev/sda1", "Backup"}},
-            mounted);
-        QCOMPARE(drives.size(), 2);
-        const auto backup = drives.at(0).toMap();
+        const auto drives = Places::physicalDrives(
+            {data}, "/dev/mapper/root",
+            {{"/dev/nvme0n1p8", "LinuxD"},
+             {"/dev/mapper/root", "System"},
+             {"/dev/loop3", "Snap"},
+             {"/dev/zram0", "Swap"},
+             {"/dev/bus/usb/001/002", "Phone"},
+             {"", "Empty"},
+             {"/dev/sda1", "Backup"},
+             {"/dev/sdb1", ""},
+             {"/dev/sda1", "Backup"}});
+        QCOMPARE(drives.size(), 3);
+        QCOMPARE(drives.at(0).toMap().value("name").toString(), QString("LinuxD"));
+        QCOMPARE(drives.at(0).toMap().value("path").toString(), QString("/run/media/me/LinuxD"));
+        QVERIFY(!drives.at(0).toMap().contains("device"));
+
+        const auto backup = drives.at(1).toMap();
         QCOMPARE(backup.value("name").toString(), QString("Backup"));
         QCOMPARE(backup.value("volume").toString(), QString("/dev/sda1"));
         QCOMPARE(backup.value("path").toString(), QString());
         QCOMPARE(backup.value("release").toString(), QString());
         QCOMPARE(backup.value("free").toLongLong(), -1);
-        QCOMPARE(drives.at(1).toMap().value("name").toString(), QString("sdb1"));
+        QVERIFY(!backup.contains("device"));
+
+        QCOMPARE(drives.at(2).toMap().value("name").toString(), QString("sdb1"));
+        QCOMPARE(drives.at(2).toMap().value("volume").toString(), QString("/dev/sdb1"));
     }
 
     void disksParseWholeDisksFromUdisks()
@@ -1812,6 +1829,7 @@ private slots:
                     }
                     property QtObject places: QtObject {
                         signal failed(string message)
+                        signal mounted(string volume, string root)
                         property string home: "/tmp"
                         property var places: [{ name: "Docs", path: win.docsPath, icon: "folder" }]
                         property var pinned: []
@@ -1819,6 +1837,7 @@ private slots:
                         property var devices: []
                         function unpin(p) {}
                         function hideFromHome(p) {}
+                        function mount(volume) {}
                     }
                     property QtObject plugins: QtObject {
                         property var sections: []
@@ -1949,11 +1968,13 @@ private slots:
                     }
                     property QtObject places: QtObject {
                         signal failed(string message)
+                        signal mounted(string volume, string root)
                         property string home: "/tmp"
                         property var places: [{ name: "Documents", path: win.docsPath, icon: "folder" }]
                         property var pinned: []
                         property var views: [{ name: "Trash", path: "trash:", icon: "trash" }]
                         property var devices: []
+                        function mount(volume) {}
                     }
                     property QtObject plugins: QtObject {
                         property var sections: []
@@ -2039,6 +2060,209 @@ private slots:
             QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
             QCOMPARE(f.sidebar->property("targetFileOps").value<QObject *>(), leftOps);
         }
+    }
+
+    void sidebarUnmountedDriveMountingAndMenu()
+    {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath("theme"));
+        Translator translator(dir.filePath("language"), dir.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                width: 600; height: 480; visible: true
+                property var mountCalls: []
+                property var driveAtCalls: []
+                property QtObject fileOps: QtObject {
+                    function driveAt(p) {
+                        win.driveAtCalls = win.driveAtCalls.concat([p])
+                        return { id: "disk-1" }
+                    }
+                    function canDrop() { return false }
+                    function localPaths() { return [] }
+                }
+                property QtObject places: QtObject {
+                    signal failed(string message)
+                    signal mounted(string volume, string root)
+                    property string home: "/tmp/home"
+                    property var places: [
+                        { name: "Documents", path: "/tmp/home/Documents", icon: "folder" }
+                    ]
+                    property var pinned: []
+                    property var views: []
+                    property var devices: [
+                        { name: "Backup", path: "", icon: "drive", release: "", free: -1, volume: "/dev/sda1" }
+                    ]
+                    function mount(volume) { win.mountCalls = win.mountCalls.concat([volume]) }
+                    function eject(path) {}
+                    function unpin(path) {}
+                    function hideFromHome(path) {}
+                }
+                property QtObject plugins: QtObject {
+                    property var sections: []
+                    property var marks: ({})
+                }
+                Component {
+                    id: paneFactory
+                    QtObject {
+                        id: p
+                        property var started: []
+                        property var navigated: []
+                        property string currentPath: "/etc"
+                        property var paneFileOps: win.fileOps
+                        property string viewMode: "list"
+                        property var currentSort: ({ glyph: "sort-name", tip: "Sorted by name" })
+                        property var sortOrders: []
+                        property QtObject paneBackend: QtObject {
+                            property string path: p.currentPath
+                            function navigate(to) {
+                                p.currentPath = to
+                                p.navigated = p.navigated.concat([to])
+                            }
+                            function showMessage(m) {}
+                        }
+                        function startAt(to) { p.started = p.started.concat([to]) }
+                        function focusView() {}
+                    }
+                }
+                property var leftPane: paneFactory.createObject(win)
+                property var rightPane: paneFactory.createObject(win)
+                property var backend: leftPane.paneBackend
+                Sidebar {
+                    id: sidebar
+                    objectName: "sidebar"
+                    width: 220; height: parent.height
+                    pane: win.leftPane
+                }
+                function makeEphemeralPane() { return paneFactory.createObject(win) }
+                function driveMenuLoader() {
+                    return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith("DriveMenu.qml"))
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarUnmountedDriveTest.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY(root);
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+        auto *places = root->property("places").value<QObject *>();
+        auto *leftPane = root->property("leftPane").value<QObject *>();
+        auto *rightPane = root->property("rightPane").value<QObject *>();
+        QVERIFY(sidebar && places && leftPane && rightPane);
+
+        const QVariantMap unmountedDrive{
+            {"name", "Backup"}, {"path", ""}, {"icon", "drive"}, {"release", ""}, {"free", -1}, {"volume", "/dev/sda1"}
+        };
+
+        // 1. Delayed mounted() navigates the requesting pane after sidebar.pane switches in split view,
+        //    even if the other pane navigates from the sidebar while the mount is in flight.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(root->property("mountCalls").toStringList(), QStringList({"/dev/sda1"}));
+        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        sidebar->setProperty("pane", QVariant::fromValue(rightPane));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Backup")));
+        QCOMPARE(leftPane->property("started").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QCOMPARE(rightPane->property("started").toStringList(), QStringList({"/tmp/home/Documents"}));
+        QCOMPARE(rightPane->property("navigated").toStringList(), QStringList({"/tmp/home/Documents"}));
+        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+
+        // 2. Delayed mounted() does NOT hijack surviving pane when requesting pane is destroyed.
+        QVariant ephemeralVar;
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "makeEphemeralPane", Q_RETURN_ARG(QVariant, ephemeralVar)));
+        QPointer<QObject> ephemeralPane = ephemeralVar.value<QObject *>();
+        QVERIFY(ephemeralPane);
+        sidebar->setProperty("pane", QVariant::fromValue(ephemeralPane.data()));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        sidebar->setProperty("pane", QVariant::fromValue(leftPane));
+        QPointer<QObject> ephemeralBackend = ephemeralPane->property("paneBackend").value<QObject *>();
+        QVERIFY(ephemeralBackend);
+        ephemeralPane->deleteLater();
+        QTRY_VERIFY(ephemeralPane.isNull());
+        QVERIFY(ephemeralBackend.isNull());
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Backup2")));
+        QCOMPARE(leftPane->property("navigated").toStringList(), QStringList({"/run/media/me/Backup"}));
+        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+
+        // 3. Navigating elsewhere or empty-root mounted() clears mounting.
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "go", Q_ARG(QVariant, QString("/tmp/home/Documents"))));
+        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "/run/media/me/Late")));
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/tmp/home/Documents"}));
+
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "openDrive", Q_ARG(QVariant, unmountedDrive)));
+        QCOMPARE(sidebar->property("mounting").toString(), QString("/dev/sda1"));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted",
+                                          Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "")));
+        QVERIFY(sidebar->property("mounting").toString().isEmpty());
+        QCOMPARE(leftPane->property("navigated").toStringList(),
+                 QStringList({"/run/media/me/Backup", "/tmp/home/Documents"}));
+
+        // 4. focusSidebar() stays on index 0 when activePath is empty (e.g. viewing /etc),
+        //    rather than matching the unmounted drive's empty path.
+        leftPane->setProperty("currentPath", QString("/etc"));
+        QCOMPARE(sidebar->property("activePath").toString(), QString());
+        sidebar->setProperty("cursor", 1);
+        QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+        QCOMPARE(sidebar->property("cursor").toInt(), 0);
+
+        // 5. DriveMenu on an unmounted drive hides Eject/Unmount and Format and invokes places.mount(volume).
+        sidebar->setProperty("cursor", sidebar->property("devicesAt").toInt());
+        QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+        QVariant loaderVar;
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "driveMenuLoader", Q_RETURN_ARG(QVariant, loaderVar)));
+        auto *driveLoader = loaderVar.value<QQuickItem *>();
+        QVERIFY(driveLoader);
+        QTRY_VERIFY(driveLoader->property("active").toBool());
+        QObject *driveMenu = driveLoader->property("item").value<QObject *>();
+        QVERIFY(driveMenu);
+        QTRY_VERIFY(driveMenu->property("visible").toBool());
+        QVERIFY(root->property("driveAtCalls").toStringList().isEmpty());
+
+        const int menuCount = driveMenu->property("count").toInt();
+        QCOMPARE(menuCount, 4);
+        auto menuItem = [&](int index) -> QQuickItem * {
+            QQuickItem *item = nullptr;
+            QMetaObject::invokeMethod(driveMenu, "itemAt", Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, index));
+            return item;
+        };
+        QQuickItem *mountItem = menuItem(0);
+        QQuickItem *releaseItem = menuItem(1);
+        QQuickItem *sepItem = menuItem(2);
+        QQuickItem *formatItem = menuItem(3);
+        QVERIFY(mountItem && releaseItem && sepItem && formatItem);
+        QCOMPARE(mountItem->property("text").toString(), QString("Mount"));
+        QCOMPARE(mountItem->property("shown").toBool(), true);
+        QCOMPARE(releaseItem->property("shown").toBool(), false);
+        QCOMPARE(sepItem->property("shown").toBool(), false);
+        QCOMPARE(formatItem->property("shown").toBool(), false);
+
+        const int mountsBefore = root->property("mountCalls").toStringList().size();
+        QVERIFY(QMetaObject::invokeMethod(mountItem, "triggered"));
+        QCOMPARE(root->property("mountCalls").toStringList().size(), mountsBefore + 1);
+        QCOMPARE(root->property("mountCalls").toStringList().last(), QString("/dev/sda1"));
+        QVERIFY(QMetaObject::invokeMethod(driveMenu, "close"));
+        QTRY_VERIFY(!driveMenu->property("visible").toBool());
     }
 };
 

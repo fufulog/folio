@@ -2,6 +2,7 @@
 
 #include <QFutureWatcher>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 #include <QVariantList>
 
@@ -72,20 +73,17 @@ public:
         bool canUnmount = false;
         qint64 free = -1;
     };
-    // The physical drives among the mounts, one entry per drive: removable
-    // and extra internal disks, never the system's own partitions. Each
-    // says how it's let go of ("release": "eject", "unmount", or empty when
-    // it can't be) and how much is free.
-    static QVariantList physicalDrives(const QList<Mount> &mounts, const QString &systemDevice);
-
     struct Volume {
         QString device;
         QString name;
     };
-    // Drives GIO knows but nobody has mounted (a second internal disk, a
-    // stick left unmounted), after the mounted ones: each has no path yet,
-    // only its "volume" to mount, and nothing free to show.
-    static QVariantList unmountedDrives(const QList<Volume> &volumes, const QVariantList &mounted);
+    // The physical drives among the mounts, one entry per drive: removable
+    // and extra internal disks, never the system's own partitions. Each
+    // says how it's let go of ("release": "eject", "unmount", or empty when
+    // it can't be) and how much is free. Unmounted block volumes follow,
+    // with no path yet, only their "volume" to mount, and nothing free.
+    static QVariantList physicalDrives(const QList<Mount> &mounts, const QString &systemDevice,
+                                       const QList<Volume> &unmounted = {});
 
 signals:
     void changed();
@@ -93,10 +91,12 @@ signals:
     // leaves, so Folio itself doesn't keep it busy.
     void releasing(const QString &root);
     void failed(const QString &message);
-    // The drive on `volume` is mounted at `root`.
+    // The drive on `volume` finished mounting: `root` is where it landed, or
+    // empty if mounting didn't complete with a mount point.
     void mounted(const QString &volume, const QString &root);
 
 private:
+    struct Mounting;
     void refreshPlaces();
     void refreshDevices();
     // Every mount and its free space, read off the UI thread: reading them
@@ -125,4 +125,6 @@ private:
     bool m_rereadMounts = false;
     // The device the system runs from, read once: it doesn't change.
     QString m_systemDevice;
+    // Volumes whose mount is currently in flight, so repeat clicks don't stack.
+    QSet<QString> m_mounting;
 };

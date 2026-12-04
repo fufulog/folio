@@ -25,6 +25,8 @@ Rectangle {
     enabled: !(pane && pane.asking)
     // A place picked here starts the columns at it, rather than at the folders above it.
     function go(path) {
+        if (target === mountingTarget)
+            clearMounting()
         if (pane)
             pane.startAt(path)
         target.navigate(path)
@@ -34,23 +36,23 @@ Rectangle {
             pane.focusView()
     }
     // A drive listed but not mounted yet is mounted first, and opened once
-    // it is (where it lands is only known then).
-    property string mounting
+    // it is (where it lands is only known then), in the pane that asked for it.
+    property string mounting: ""
+    property var mountingPane: null
+    property var mountingTarget: null
+    function clearMounting() {
+        mounting = ""
+        mountingPane = null
+        mountingTarget = null
+    }
     function openDrive(drive) {
         if (drive.volume) {
             mounting = drive.volume
+            mountingPane = pane
+            mountingTarget = target
             places.mount(drive.volume)
         } else {
             go(drive.path)
-        }
-    }
-    Connections {
-        target: places
-        function onMounted(volume, root) {
-            if (volume !== sidebar.mounting)
-                return
-            sidebar.mounting = ""
-            sidebar.go(root)
         }
     }
 
@@ -84,7 +86,7 @@ Rectangle {
         // in what it opens), or the top.
         let at = 0
         for (let i = 0; i < rows.length; ++i)
-            if (rows[i].root !== undefined ? inside(rows[i].root) : rows[i].path === activePath)
+            if (rows[i].root !== undefined ? inside(rows[i].root) : !!rows[i].path && rows[i].path === activePath)
                 at = i
         cursor = at
         forceActiveFocus()
@@ -95,10 +97,8 @@ Rectangle {
             return
         if (row.root !== undefined)
             sidebar.target.open(row.path)
-        else if (row.volume)
-            openDrive(row)
         else
-            sidebar.go(row.path)
+            openDrive(row)
         finish()
     }
     function reveal(item) {
@@ -203,10 +203,23 @@ Rectangle {
         return best
     }
 
-    // A drive that couldn't be let go of says why where the files are.
+    // A drive that couldn't be let go of or mounted says why where the files
+    // are; an unmounted one picked here opens in the pane that asked for it.
     Connections {
         target: places
         function onFailed(message) { sidebar.target.showMessage(message) }
+        function onMounted(volume, root) {
+            if (volume !== sidebar.mounting)
+                return
+            const p = sidebar.mountingPane
+            const t = sidebar.mountingTarget
+            sidebar.clearMounting()
+            if (!root || !t)
+                return
+            if (p)
+                p.startAt(root)
+            t.navigate(root)
+        }
     }
 
     component SectionLabel: FolioText {
