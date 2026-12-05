@@ -2481,7 +2481,8 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
         QCOMPARE(sidebar->property("cursor").toInt(), 0);
 
-        // 4b. Unmounted drives render dimmed with an "Unmounted" subtitle, unlike mounted drives.
+        // 4b. Unmounted drives render dimmed with no subtitle at rest, and reveal a
+        //     "mount" IconButton in place of the drive icon when focused/hovered.
         auto rowNamed = [&](const QString &label) -> QQuickItem * {
             QVariant out;
             QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, label));
@@ -2493,7 +2494,7 @@ private slots:
         QCOMPARE(mountedRow->property("dimmed").toBool(), false);
         QVERIFY(mountedRow->property("detail").toString().contains("free"));
         QCOMPARE(unmountedRow->property("dimmed").toBool(), true);
-        QCOMPARE(unmountedRow->property("detail").toString(), QString("Unmounted"));
+        QCOMPARE(unmountedRow->property("detail").toString(), QString());
 
         auto labelColor = [](QQuickItem *row, const QString &text) -> QColor {
             QQuickItem *label = findVisibleItem(row, [&](QQuickItem *it) {
@@ -2506,6 +2507,12 @@ private slots:
                 return it->property("name").toString() == "drive";
             });
         };
+        auto actionButton = [](QQuickItem *row, const QString &glyphName) -> QQuickItem * {
+            for (QQuickItem *child : row->findChildren<QQuickItem *>())
+                if (child->property("glyph").toString() == glyphName)
+                    return child;
+            return nullptr;
+        };
         QCOMPARE(labelColor(mountedRow, "USB Drive").rgba(), theme.foreground().rgba());
         QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.secondaryForeground().rgba());
         QQuickItem *mountedGlyph = glyphItem(mountedRow);
@@ -2516,10 +2523,24 @@ private slots:
         QVERIFY(unmountedGlyph->opacity() < 1.0);
         QCOMPARE(unmountedGlyph->property("color").value<QColor>().rgba(), theme.secondaryForeground().rgba());
 
-        // 5. DriveMenu on an unmounted drive hides Eject/Unmount and Format and invokes places.mount(volume).
+        QQuickItem *mountButton = actionButton(unmountedRow, "mount");
+        QVERIFY(mountButton);
+        QCOMPARE(mountButton->isVisible(), false);
+        QCOMPARE(mountButton->property("text").toString(), QString("Mount"));
+
+        // Focusing the unmounted row lifts its label and swaps the drive glyph for the mount button.
         sidebar->setProperty("cursor", sidebar->property("devicesAt").toInt() + 1);
         QCOMPARE(labelColor(unmountedRow, "Backup").rgba(), theme.foreground().rgba());
-        QCOMPARE(unmountedGlyph->opacity(), 1.0);
+        QCOMPARE(mountButton->isVisible(), true);
+        QCOMPARE(unmountedGlyph->opacity(), 0.0);
+
+        const int buttonMountsBefore = root->property("mountCalls").toStringList().size();
+        QVERIFY(QMetaObject::invokeMethod(mountButton, "clicked"));
+        QCOMPARE(root->property("mountCalls").toStringList().size(), buttonMountsBefore + 1);
+        QCOMPARE(root->property("mountCalls").toStringList().last(), QString("/dev/sda1"));
+        QVERIFY(QMetaObject::invokeMethod(places, "mounted", Q_ARG(QString, "/dev/sda1"), Q_ARG(QString, "")));
+
+        // 5. DriveMenu on an unmounted drive hides Eject/Unmount and Format and invokes places.mount(volume).
         QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
         QVariant loaderVar;
         QVERIFY(QMetaObject::invokeMethod(root.get(), "driveMenuLoader", Q_RETURN_ARG(QVariant, loaderVar)));

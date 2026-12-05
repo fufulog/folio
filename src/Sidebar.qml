@@ -590,10 +590,10 @@ Rectangle {
                 }
             }
 
-            // Each drive says how much is free under its name (or that it's
-            // unmounted), and while it's hovered or has the keyboard its icon
-            // becomes the button that ejects it. Right-clicked, it has a menu
-            // of what else can be done to it.
+            // Each drive says how much is free under its name, where there's
+            // room for it, and while it's hovered or has the keyboard its icon
+            // becomes the button that ejects (or mounts) it. Right-clicked, it
+            // has a menu of what else can be done to it.
             SectionLabel { text: qsTr("Devices"); visible: places.devices.length > 0 }
             Repeater {
                 id: driveRows
@@ -607,12 +607,10 @@ Rectangle {
                     text: modelData.name
                     glyph: eject.visible ? "" : modelData.icon
                     active: !!modelData.path && sidebar.activePath === modelData.path
-                    dimmed: !!modelData.volume
+                    dimmed: !!modelData.volume && !eject.hovered
                     onClicked: sidebar.openDrive(modelData)
                     detail: {
                         translator.language // Re-read when the language (and so its digits) changes.
-                        if (modelData.volume)
-                            return qsTr("Unmounted")
                         return modelData.free < 0 ? "" : Format.free(modelData.free)
                     }
                     TapHandler {
@@ -621,16 +619,17 @@ Rectangle {
                     }
                     IconButton {
                         id: eject
+                        readonly property bool unmounted: !!driveRow.modelData.volume
                         // Where the drive's own icon is, centered on it.
                         anchors.left: parent.left
                         anchors.leftMargin: driveRow.leftPadding + Math.round(9 * theme.textScale) - width / 2
                         anchors.verticalCenter: parent.verticalCenter
                         implicitWidth: Math.round(28 * theme.textScale)
                         implicitHeight: Math.round(28 * theme.textScale)
-                        visible: driveRow.modelData.release !== "" && (driveRow.hovered || hovered || driveRow.keyed)
-                        glyph: "eject"
-                        text: driveRow.modelData.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
-                        onClicked: places.eject(driveRow.modelData.path)
+                        visible: (unmounted || driveRow.modelData.release !== "") && (driveRow.hovered || hovered || driveRow.keyed)
+                        glyph: unmounted ? "mount" : "eject"
+                        text: unmounted ? qsTr("Mount") : (driveRow.modelData.release === "eject" ? qsTr("Eject") : qsTr("Unmount"))
+                        onClicked: unmounted ? sidebar.openDrive(driveRow.modelData) : places.eject(driveRow.modelData.path)
                     }
                 }
             }
